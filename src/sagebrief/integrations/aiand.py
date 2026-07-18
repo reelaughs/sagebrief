@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from openai import OpenAI
 
 from ..config import DEFAULT_AIAND_MODEL, KIMI_K27_CODE_MODEL, Settings
@@ -51,3 +53,38 @@ def recorded_k27_diagnostic() -> str:
         "K2.7 Code diagnostic recorded: authentication passed; model access passed; "
         "operational warning: always-on thinking consumed bounded completion caps before visible content."
     )
+
+
+def aiand_client(settings: Settings) -> OpenAI:
+    if not settings.aiand_api_key:
+        raise ProviderConfigError("AIAND_API_KEY is required.")
+    if not settings.aiand_base_url:
+        raise ProviderConfigError("AIAND_BASE_URL is required.")
+    return OpenAI(
+        api_key=settings.aiand_api_key,
+        base_url=settings.aiand_base_url,
+        timeout=settings.request_timeout_seconds,
+    )
+
+
+def kimi_json_completion(
+    settings: Settings,
+    *,
+    messages: list[dict[str, str]],
+    response_format: dict[str, str] | None = None,
+) -> str:
+    client = aiand_client(settings)
+    kwargs = {
+        "model": settings.aiand_model,
+        "messages": messages,
+        "max_tokens": settings.aiand_synthesis_max_completion_tokens,
+        "temperature": 0,
+    }
+    if response_format is not None:
+        kwargs["response_format"] = response_format
+    response = client.chat.completions.create(**kwargs)
+    return response.choices[0].message.content or ""
+
+
+def parse_json_object(payload: str) -> dict:
+    return json.loads(payload)

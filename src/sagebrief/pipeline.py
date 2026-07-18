@@ -157,6 +157,11 @@ def store_analysis_state(
     session_state["analysis_status"] = result.analysis_status
 
 
+def store_briefing_state(session_state: MutableMapping[str, Any], briefing: Briefing) -> None:
+    session_state["briefing"] = briefing
+    session_state["synthesis_status"] = "passed"
+
+
 def analysis_cache_key(document_hash: str, model: str, prompt_version: str) -> str:
     raw = f"{document_hash}:{model}:{prompt_version}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()

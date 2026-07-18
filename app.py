@@ -23,9 +23,11 @@ from sagebrief.pipeline import (
     extract_upload_to_pipeline,
     load_validated_fixture,
     run_doubleword_analysis,
+    store_briefing_state,
     store_analysis_state,
     store_extraction_state,
 )
+from sagebrief.synthesis import synthesize_briefing_with_kimi
 from sagebrief.ui.render import render_briefing
 from sagebrief.validation import BriefingValidationError
 
@@ -48,6 +50,9 @@ def main() -> None:
     if extracted_document is not None and document_chunks:
         _render_extraction_summary(extracted_document, document_chunks)
         _render_analysis_controls(extracted_document, document_chunks)
+        briefing = st.session_state.get("briefing")
+        if briefing is not None:
+            render_briefing(briefing, is_fixture=False)
     elif show_fixture:
         _render_fixture()
     else:
@@ -197,6 +202,8 @@ def _render_analysis_controls(extracted_document, document_chunks: list) -> None
             retry_label = _retry_failed_label(failed_chunks)
             if st.button(retry_label):
                 _run_analysis(extracted_document, document_chunks, settings, retry_chunk_ids=set(failed_chunks))
+        if st.button("Generate briefing"):
+            _run_synthesis(extracted_document, settings)
         if st.button("Run analysis again"):
             st.session_state["confirm_replace_analysis"] = True
         if st.session_state.get("confirm_replace_analysis"):
@@ -245,6 +252,25 @@ def _run_analysis(extracted_document, document_chunks: list, settings: Settings,
     except Exception as exc:
         progress.empty()
         st.error(sanitize_provider_error(exc))
+
+
+def _run_synthesis(extracted_document, settings: Settings) -> None:
+    merged = st.session_state.get("merged_analysis")
+    if merged is None:
+        st.error("Run section analysis before synthesis.")
+        return
+    with st.spinner("Generating source-grounded briefing..."):
+        try:
+            result = synthesize_briefing_with_kimi(
+                document=extracted_document,
+                merged=merged,
+                settings=settings,
+                schema_path=ROOT / "schema" / "briefing.schema.json",
+            )
+            store_briefing_state(st.session_state, result.briefing)
+            st.success("Briefing generated.")
+        except Exception as exc:
+            st.error(sanitize_provider_error(exc))
 
 
 def _render_analysis_summary() -> None:
@@ -411,6 +437,8 @@ def _ensure_session_defaults() -> None:
     st.session_state.setdefault("analysis_status", None)
     st.session_state.setdefault("confirm_replace_analysis", False)
     st.session_state.setdefault("required_chunk_count", 0)
+    st.session_state.setdefault("briefing", None)
+    st.session_state.setdefault("synthesis_status", None)
 
 
 def _upload_key(uploaded_file) -> str:
@@ -437,6 +465,8 @@ def _clear_extraction_state() -> None:
     st.session_state["analysis_status"] = None
     st.session_state["confirm_replace_analysis"] = False
     st.session_state["required_chunk_count"] = 0
+    st.session_state["briefing"] = None
+    st.session_state["synthesis_status"] = None
 
 
 if __name__ == "__main__":
