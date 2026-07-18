@@ -136,6 +136,12 @@ class CandidateActor(SourceCandidate):
     role: str = Field(min_length=10, max_length=400)
 
 
+class CandidateResource(SourceCandidate):
+    name: str = Field(min_length=1, max_length=120)
+    entity_type: str = Field(min_length=2, max_length=80)
+    description: str = Field(min_length=5, max_length=400)
+
+
 class CandidateClaim(SourceCandidate):
     statement: str = Field(min_length=15, max_length=600)
     claim_type: str = Field(min_length=2, max_length=80)
@@ -146,19 +152,101 @@ class CandidateMechanism(SourceCandidate):
     relation: str = Field(min_length=2, max_length=80)
 
 
+class CandidateAssumption(SourceCandidate):
+    statement: str = Field(min_length=5, max_length=500)
+
+
+class CandidateRisk(SourceCandidate):
+    title: str = Field(min_length=3, max_length=160)
+    description: str = Field(min_length=5, max_length=500)
+    trade_off: str | None = Field(default=None, min_length=5, max_length=500)
+
+
+class CandidateMetric(SourceCandidate):
+    name: str = Field(min_length=2, max_length=160)
+    definition: str = Field(min_length=5, max_length=500)
+    value: str | None = Field(default=None, min_length=1, max_length=160)
+    unit: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class CandidateUncertainty(SourceCandidate):
+    issue: str = Field(min_length=3, max_length=240)
+    why_uncertain: str = Field(min_length=5, max_length=500)
+
+
+class CandidateGlossaryTerm(SourceCandidate):
+    term: str = Field(min_length=1, max_length=120)
+    definition: str = Field(min_length=5, max_length=500)
+
+
+class CandidateRelationship(SourceCandidate):
+    source: str = Field(min_length=1, max_length=160)
+    target: str = Field(min_length=1, max_length=160)
+    relationship: str = Field(min_length=2, max_length=160)
+
+
 class SectionExtract(SageBriefModel):
     chunk_id: str = Field(pattern=r"^chunk_[0-9]{3}$")
     pages: list[int] = Field(min_length=1)
     document_profile: DocumentProfileCandidate | None = None
     actors: list[CandidateActor] = Field(default_factory=list)
+    resources: list[CandidateResource] = Field(default_factory=list)
+    actor_relationships: list[CandidateRelationship] = Field(default_factory=list)
     claims: list[CandidateClaim] = Field(default_factory=list)
     mechanisms: list[CandidateMechanism] = Field(default_factory=list)
+    mechanism_relationships: list[CandidateRelationship] = Field(default_factory=list)
     evidence: list[SourceCandidate] = Field(default_factory=list)
-    assumptions: list[SourceCandidate] = Field(default_factory=list)
-    risks: list[SourceCandidate] = Field(default_factory=list)
-    metrics: list[SourceCandidate] = Field(default_factory=list)
-    uncertainties: list[SourceCandidate] = Field(default_factory=list)
-    glossary_terms: list[SourceCandidate] = Field(default_factory=list)
+    assumptions: list[CandidateAssumption] = Field(default_factory=list)
+    risks: list[CandidateRisk] = Field(default_factory=list)
+    metrics: list[CandidateMetric] = Field(default_factory=list)
+    uncertainties: list[CandidateUncertainty] = Field(default_factory=list)
+    glossary_terms: list[CandidateGlossaryTerm] = Field(default_factory=list)
+
+
+class CitationRecord(SageBriefModel):
+    id: str = Field(pattern=r"^cit_[0-9]{4}$")
+    chunk_id: str = Field(pattern=r"^chunk_[0-9]{3}$")
+    page: int = Field(ge=1, le=60)
+    quote: str = Field(min_length=12, max_length=700)
+
+
+class MergedDocumentProfileCandidate(SageBriefModel):
+    id: str = Field(pattern=r"^profile_[0-9]{3}$")
+    chunk_id: str = Field(pattern=r"^chunk_[0-9]{3}$")
+    document_type: str
+    purpose: str
+    structure_summary: str
+    citation_ids: list[str] = Field(min_length=1)
+
+
+class MergedItem(SageBriefModel):
+    id: str
+    item_type: str
+    title: str
+    details: dict[str, Any] = Field(default_factory=dict)
+    chunk_ids: list[str] = Field(min_length=1)
+    citation_ids: list[str] = Field(min_length=1)
+
+
+class MergedSectionAnalysis(SageBriefModel):
+    prompt_version: str
+    model: str
+    document_hash: str
+    document_profiles: list[MergedDocumentProfileCandidate] = Field(default_factory=list)
+    citations: list[CitationRecord] = Field(default_factory=list)
+    actors: list[MergedItem] = Field(default_factory=list)
+    resources: list[MergedItem] = Field(default_factory=list)
+    actor_relationships: list[MergedItem] = Field(default_factory=list)
+    claims: list[MergedItem] = Field(default_factory=list)
+    mechanisms: list[MergedItem] = Field(default_factory=list)
+    mechanism_relationships: list[MergedItem] = Field(default_factory=list)
+    evidence: list[MergedItem] = Field(default_factory=list)
+    assumptions: list[MergedItem] = Field(default_factory=list)
+    risks: list[MergedItem] = Field(default_factory=list)
+    metrics: list[MergedItem] = Field(default_factory=list)
+    uncertainties: list[MergedItem] = Field(default_factory=list)
+    glossary_terms: list[MergedItem] = Field(default_factory=list)
+    failed_chunks: list[str] = Field(default_factory=list)
 
 
 class CitationMixin(SageBriefModel):

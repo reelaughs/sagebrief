@@ -4,14 +4,28 @@ import sys
 from pathlib import Path
 
 import streamlit as st
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+load_dotenv(ROOT / ".env", override=False)
+
+from sagebrief.config import Settings
+from sagebrief.integrations.doubleword import SECTION_EXTRACT_PROMPT_VERSION, sanitize_provider_error
+from sagebrief.merge import analysis_counts
 from sagebrief.pdf import MAX_PDF_BYTES, PDFValidationError
-from sagebrief.pipeline import extract_upload_to_pipeline, load_validated_fixture, store_extraction_state
+from sagebrief.pipeline import (
+    analysis_display_state,
+    analysis_cache_key,
+    extract_upload_to_pipeline,
+    load_validated_fixture,
+    run_doubleword_analysis,
+    store_analysis_state,
+    store_extraction_state,
+)
 from sagebrief.ui.render import render_briefing
 from sagebrief.validation import BriefingValidationError
 
@@ -33,7 +47,7 @@ def main() -> None:
 
     if extracted_document is not None and document_chunks:
         _render_extraction_summary(extracted_document, document_chunks)
-        st.info("Extraction complete. AI briefing generation is the next stage.")
+        _render_analysis_controls(extracted_document, document_chunks)
     elif show_fixture:
         _render_fixture()
     else:
@@ -154,12 +168,227 @@ def _render_sidebar():
 
 def _render_extraction_summary(extracted_document, document_chunks: list) -> None:
     st.subheader("Extraction summary")
+    st.markdown(f"**Filename:** {extracted_document.filename}")
+    st.markdown("**Status:** Ready for analysis")
+    columns = st.columns(3)
+    columns[0].metric("Pages", extracted_document.page_count)
+    columns[1].metric("Characters", f"{extracted_document.total_character_count:,}")
+    columns[2].metric("Chunks", len(document_chunks))
+
+
+def _render_analysis_controls(extracted_document, document_chunks: list) -> None:
+    settings = Settings.from_env()
+    document_hash = st.session_state.get("document_hash") or ""
+    current_cache_key = analysis_cache_key(
+        document_hash,
+        settings.doubleword_model or "",
+        SECTION_EXTRACT_PROMPT_VERSION,
+    )
+    cached = (
+        st.session_state.get("analysis_cache_key") == current_cache_key
+        and st.session_state.get("merged_analysis") is not None
+    )
+
+    if cached:
+        _render_analysis_summary()
+        _render_section_review()
+        failed_chunks = _failed_chunk_ids()
+        if failed_chunks:
+            retry_label = _retry_failed_label(failed_chunks)
+            if st.button(retry_label):
+                _run_analysis(extracted_document, document_chunks, settings, retry_chunk_ids=set(failed_chunks))
+        if st.button("Run analysis again"):
+            st.session_state["confirm_replace_analysis"] = True
+        if st.session_state.get("confirm_replace_analysis"):
+            st.warning("Running analysis again will replace the existing successful intermediate analysis.")
+            confirm = st.checkbox("Confirm replacing current analysis")
+            if confirm and st.button("Confirm and run analysis again"):
+                st.session_state["confirm_replace_analysis"] = False
+                _run_analysis(extracted_document, document_chunks, settings)
+        return
+
+    st.info("Extraction complete. AI briefing generation is the next stage.")
+    if st.button("Analyze document"):
+        _run_analysis(extracted_document, document_chunks, settings)
+
+
+def _run_analysis(extracted_document, document_chunks: list, settings: Settings, *, retry_chunk_ids=None) -> None:
+    progress = st.empty()
+
+    def update_progress(completed: int, total: int, _chunk_id: str) -> None:
+        progress.info(f"Analyzing section {completed} of {total}")
+
+    try:
+        if retry_chunk_ids:
+            labels = []
+            for chunk_id in sorted(retry_chunk_ids):
+                chunk = _chunk_by_id(chunk_id)
+                labels.append(_page_range_label(chunk.pages if chunk else []))
+            progress.info("Retrying failed section " + ", ".join(labels))
+        result = run_doubleword_analysis(
+            document=extracted_document,
+            chunks=document_chunks,
+            document_hash=st.session_state.get("document_hash") or "",
+            settings=settings,
+            json_mode=True,
+            existing_results=st.session_state.get("section_map_results") or [],
+            retry_chunk_ids=retry_chunk_ids,
+            progress_callback=update_progress,
+        )
+        store_analysis_state(st.session_state, result)
+        if result.ready_for_synthesis:
+            progress.success("Section extraction complete.")
+        else:
+            progress.warning("Section extraction partially completed.")
+        _render_analysis_summary()
+        _render_section_review()
+    except Exception as exc:
+        progress.empty()
+        st.error(sanitize_provider_error(exc))
+
+
+def _render_analysis_summary() -> None:
+    merged = st.session_state.get("merged_analysis")
+    map_results = st.session_state.get("section_map_results") or []
+    if merged is None:
+        return
+    counts = analysis_counts(merged)
+    passed_count = sum(1 for item in map_results if item.passed)
+    required_count = int(st.session_state.get("required_chunk_count") or len(map_results))
+    is_partial = st.session_state.get("analysis_status") == "partial_failure"
+    display_state = analysis_display_state(
+        passed_count=passed_count,
+        required_count=required_count,
+        partial_failure=is_partial,
+    )
+    st.subheader("Intermediate analysis summary")
+    st.caption("Intermediate extraction - final narrative not yet synthesized.")
+    if is_partial:
+        st.warning(display_state["message"])
+        st.markdown(f"**Status:** {display_state['status']}")
+        st.warning(display_state["readiness"])
+    st.markdown(f"**Detected document type:** {counts['document_type']}")
+    st.markdown(f"**Detected purpose:** {counts['purpose']}")
     columns = st.columns(5)
-    columns[0].metric("Filename", extracted_document.filename)
-    columns[1].metric("Pages", extracted_document.page_count)
-    columns[2].metric("Characters", f"{extracted_document.total_character_count:,}")
-    columns[3].metric("Chunks", len(document_chunks))
-    columns[4].metric("Status", "Ready for analysis")
+    columns[0].metric("Processed chunks", f"{passed_count}/{required_count}")
+    columns[1].metric("Actors", counts["actor_count"])
+    columns[2].metric("Claims", counts["claim_count"])
+    columns[3].metric("Mechanisms", counts["mechanism_count"])
+    columns[4].metric("Assumptions", counts["assumption_count"])
+    columns = st.columns(3)
+    columns[0].metric("Risks", counts["risk_count"])
+    columns[1].metric("Terms", counts["term_count"])
+    columns[2].metric("Resources", counts["resource_count"])
+    columns = st.columns(2)
+    columns[0].metric("Unique citations", counts["unique_citation_count"])
+    columns[1].metric("Citation references", counts["citation_reference_count"])
+    if not is_partial:
+        st.markdown(f"**Status:** {display_state['status']}")
+
+
+def _render_section_review() -> None:
+    map_results = st.session_state.get("section_map_results") or []
+    with st.expander("Section extraction review"):
+        st.caption("Intermediate extraction - final narrative not yet synthesized.")
+        for result in map_results:
+            chunk = _chunk_by_id(result.chunk_id)
+            page_range = _page_range_label(chunk.pages if chunk else [])
+            status = "pass" if result.passed else "fail"
+            st.markdown(f"**{result.chunk_id}** | {page_range} | {status}")
+            st.caption(
+                f"response schema: {'passed' if result.response_schema_validation_passed else 'failed'} | "
+                f"citation validation: {'passed' if result.citation_validation_passed else 'failed'} | "
+                f"initial requests: 1 | automatic retries: {result.automatic_retry_count} | "
+                f"explicit user retries: {result.user_retry_count}"
+            )
+            if result.failure_category:
+                st.caption("failure category: " + result.failure_category.replace("_", " "))
+            if result.schema_validation_issues:
+                st.markdown("Schema validation details")
+                for issue in result.schema_validation_issues[:8]:
+                    st.caption(
+                        f"{issue.path}: {issue.issue}; expected {issue.expected_type}; "
+                        f"received {issue.received_type}"
+                    )
+            if result.extract is not None:
+                counts = _section_counts(result.extract)
+                st.write(
+                    " | ".join(
+                        f"{name}: {count}" for name, count in counts.items() if count
+                    )
+                    or "No extracted items."
+                )
+                preview = _section_preview(result.extract)
+                if preview:
+                    st.caption(preview)
+            elif result.error:
+                st.caption("error: " + result.error)
+
+
+def _section_counts(extract) -> dict[str, int]:
+    return {
+        "actors": len(extract.actors),
+        "resources": len(extract.resources),
+        "claims": len(extract.claims),
+        "mechanisms": len(extract.mechanisms) + len(extract.mechanism_relationships),
+        "assumptions": len(extract.assumptions),
+        "risks": len(extract.risks),
+        "terms": len(extract.glossary_terms),
+        "citation references": _section_citation_count(extract),
+    }
+
+
+def _section_preview(extract) -> str:
+    titles = []
+    titles.extend(f"{actor.name} (p. {actor.page})" for actor in extract.actors[:2])
+    titles.extend(f"{claim.statement} (p. {claim.page})" for claim in extract.claims[:2])
+    return "; ".join(titles[:4])
+
+
+def _section_citation_count(extract) -> int:
+    total = 1 if extract.document_profile is not None else 0
+    for field_name in (
+        "actors",
+        "resources",
+        "actor_relationships",
+        "claims",
+        "mechanisms",
+        "mechanism_relationships",
+        "evidence",
+        "assumptions",
+        "risks",
+        "metrics",
+        "uncertainties",
+        "glossary_terms",
+    ):
+        total += len(getattr(extract, field_name))
+    return total
+
+
+def _chunk_by_id(chunk_id: str):
+    for chunk in st.session_state.get("document_chunks") or []:
+        if chunk.id == chunk_id:
+            return chunk
+    return None
+
+
+def _page_range_label(pages: list[int]) -> str:
+    if not pages:
+        return "pages unavailable"
+    if len(pages) == 1:
+        return f"p. {pages[0]}"
+    return f"pp. {min(pages)}-{max(pages)}"
+
+
+def _failed_chunk_ids() -> list[str]:
+    return [result.chunk_id for result in st.session_state.get("section_map_results") or [] if not result.passed]
+
+
+def _retry_failed_label(failed_chunks: list[str]) -> str:
+    if len(failed_chunks) == 1:
+        chunk = _chunk_by_id(failed_chunks[0])
+        return f"Retry failed section ({_page_range_label(chunk.pages if chunk else [])})"
+    return f"Retry {len(failed_chunks)} failed sections"
 
 
 def _render_fixture() -> None:
@@ -173,8 +402,15 @@ def _render_fixture() -> None:
 def _ensure_session_defaults() -> None:
     st.session_state.setdefault("extracted_document", None)
     st.session_state.setdefault("document_chunks", [])
+    st.session_state.setdefault("document_hash", None)
     st.session_state.setdefault("extraction_status", None)
     st.session_state.setdefault("uploaded_file_key", None)
+    st.session_state.setdefault("analysis_cache_key", None)
+    st.session_state.setdefault("section_map_results", [])
+    st.session_state.setdefault("merged_analysis", None)
+    st.session_state.setdefault("analysis_status", None)
+    st.session_state.setdefault("confirm_replace_analysis", False)
+    st.session_state.setdefault("required_chunk_count", 0)
 
 
 def _upload_key(uploaded_file) -> str:
@@ -192,8 +428,15 @@ def _clear_stale_upload_state(uploaded_file) -> None:
 def _clear_extraction_state() -> None:
     st.session_state["extracted_document"] = None
     st.session_state["document_chunks"] = []
+    st.session_state["document_hash"] = None
     st.session_state["extraction_status"] = None
     st.session_state["uploaded_file_key"] = None
+    st.session_state["analysis_cache_key"] = None
+    st.session_state["section_map_results"] = []
+    st.session_state["merged_analysis"] = None
+    st.session_state["analysis_status"] = None
+    st.session_state["confirm_replace_analysis"] = False
+    st.session_state["required_chunk_count"] = 0
 
 
 if __name__ == "__main__":
