@@ -67,7 +67,7 @@
     },
     {
       "id": "claim_02",
-      "statement": "Reserve custody supports redemption at par.",
+      "statement": "Reserve custody supports redemption at face value.",
       "claim_type": "descriptive",
       "importance": "high",
       "qualification": "The fixture does not describe reserve composition.",
@@ -84,31 +84,43 @@
   ],
   "mechanism": {
     "title": "Fixture mint and redeem flow",
-    "summary": "Users provide cash to the issuer, tokens are created, custodians hold reserve assets, market makers support the trading price, and users can redeem tokens for cash when they exit.",
+    "summary": "Users provide cash to the issuer, the issuer mints and delivers tokens, custodians hold reserve assets that support redemption, and users can redeem tokens for cash when they exit.",
     "nodes": [
       {
         "id": "node_01",
-        "label": "User deposit",
+        "label": "User - Deposit cash",
         "node_type": "input",
-        "description": "Users deposit cash into the system."
+        "description": "User deposits cash with the issuer."
       },
       {
         "id": "node_02",
-        "label": "Token issuance",
+        "label": "Issuer - Mint tokens",
         "node_type": "process",
-        "description": "Issuer creates stablecoin tokens."
+        "description": "Issuer mints stablecoin tokens after receiving cash."
       },
       {
         "id": "node_03",
-        "label": "Reserve custody",
-        "node_type": "control",
-        "description": "Custodian holds backing assets."
+        "label": "User - Receive tokens",
+        "node_type": "output",
+        "description": "User receives minted stablecoin tokens."
       },
       {
         "id": "node_04",
-        "label": "Redemption",
+        "label": "User - Submit tokens for redemption",
+        "node_type": "process",
+        "description": "User returns tokens when exiting the system."
+      },
+      {
+        "id": "node_05",
+        "label": "Issuer - Return cash and retire tokens",
         "node_type": "output",
-        "description": "Users redeem tokens for cash."
+        "description": "Issuer returns cash and retires redeemed tokens."
+      },
+      {
+        "id": "node_06",
+        "label": "Custodian - Hold reserve assets",
+        "node_type": "control",
+        "description": "Custodian holds reserve assets that support redemption."
       }
     ],
     "edges": [
@@ -117,19 +129,43 @@
         "from_id": "node_01",
         "to_id": "node_02",
         "relation": "enables",
-        "label": "Deposits enable issuance",
+        "label": "cash enables minting",
         "citation_ids": ["ev_001"]
       },
       {
         "id": "edge_02",
+        "from_id": "node_02",
+        "to_id": "node_03",
+        "relation": "transfers_to",
+        "label": "delivers tokens",
+        "citation_ids": ["ev_008"]
+      },
+      {
+        "id": "edge_03",
         "from_id": "node_03",
         "to_id": "node_04",
         "relation": "enables",
-        "label": "Reserves support redemption",
+        "label": "tokens submitted for redemption",
+        "citation_ids": ["ev_004"]
+      },
+      {
+        "id": "edge_04",
+        "from_id": "node_04",
+        "to_id": "node_05",
+        "relation": "changes",
+        "label": "cash returned and tokens retired",
+        "citation_ids": ["ev_007"]
+      },
+      {
+        "id": "edge_05",
+        "from_id": "node_06",
+        "to_id": "node_05",
+        "relation": "enables",
+        "label": "reserves support redemption",
         "citation_ids": ["ev_002", "ev_004"]
       }
     ],
-    "citation_ids": ["ev_001", "ev_002", "ev_004"]
+    "citation_ids": ["ev_001", "ev_002", "ev_004", "ev_007", "ev_008"]
   },
   "evidence": [
     {
@@ -137,6 +173,12 @@
       "page": 1,
       "section": "Minting",
       "quote": "The issuer creates tokens when users deposit cash reserves."
+    },
+    {
+      "id": "ev_008",
+      "page": 1,
+      "section": "Minting",
+      "quote": "The issuer delivers minted tokens to the user."
     },
     {
       "id": "ev_002",
@@ -167,6 +209,12 @@
       "page": 2,
       "section": "Uncertainty",
       "quote": "The paper does not quantify all run scenarios."
+    },
+    {
+      "id": "ev_007",
+      "page": 2,
+      "section": "Redemption",
+      "quote": "The issuer returns cash and retires redeemed tokens."
     }
   ],
   "assumptions": [
@@ -205,8 +253,8 @@
   "metrics": [
     {
       "id": "metric_01",
-      "name": "Par redemption",
-      "definition": "Redemption is described as being supported at par by reserve assets.",
+      "name": "Redemption at face value",
+      "definition": "The paper states that reserve assets support redemption at the token's intended face value.",
       "value": "par",
       "unit": null,
       "methodology": null,
