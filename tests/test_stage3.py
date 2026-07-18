@@ -5,15 +5,21 @@ import threading
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from sagebrief.config import Settings
 from sagebrief.integrations import doubleword
 from sagebrief.integrations.doubleword import (
     ExtractionJobResult,
+    StructuralDiagnostic,
+    adapt_provider_section_payload,
     build_section_extract_messages,
+    citation_validation_status,
     extract_section,
     map_sections_through_doubleword,
+    parse_provider_json_object,
+    response_schema_status,
 )
 from sagebrief.merge import merge_section_extracts
 from sagebrief.models import PageText, SectionExtract, TextChunk
@@ -37,6 +43,102 @@ def test_valid_section_extract_response_and_json_mode_request():
     assert result.retry_count == 0
     assert client.calls[0]["response_format"] == {"type": "json_object"}
     assert client.calls[0]["model"] == "doubleword-model"
+
+
+def test_successful_result_has_structural_diagnostic_statuses():
+    client = FakeOpenAIClient([json.dumps(_valid_payload())])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
+
+    assert result.passed
+    assert result.structural_diagnostic is not None
+    assert result.structural_diagnostic.failure_stage == "none"
+    assert response_schema_status(result) == "passed"
+    assert citation_validation_status(result) == "passed"
+
+
+def test_fenced_json_is_parsed_before_validation():
+    payload = "```json\n" + json.dumps(_valid_payload()) + "\n```"
+    client = FakeOpenAIClient([payload])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
+
+    assert result.passed
+    assert result.structural_diagnostic is not None
+    assert result.structural_diagnostic.failure_stage == "none"
+
+
+def test_parse_rejects_extra_content_after_json_object():
+    with pytest.raises(json.JSONDecodeError):
+        parse_provider_json_object(json.dumps(_valid_payload()) + "\ntrailing prose")
+
+
+def test_missing_optional_arrays_are_filled_by_adapter():
+    payload = {
+        "chunk_id": "chunk_001",
+        "pages": [1, 2],
+        "document_profile": None,
+    }
+
+    adapted = adapt_provider_section_payload(payload)
+
+    for field_name in (
+        "actors",
+        "resources",
+        "actor_relationships",
+        "claims",
+        "mechanisms",
+        "mechanism_relationships",
+        "evidence",
+        "assumptions",
+        "risks",
+        "metrics",
+        "uncertainties",
+        "glossary_terms",
+    ):
+        assert adapted[field_name] == []
+    assert SectionExtract.model_validate(adapted)
+
+
+def test_documented_aliases_are_normalized_before_canonical_validation():
+    payload = _valid_payload()
+    payload["chunkId"] = payload.pop("chunk_id")
+    payload["documentProfile"] = payload.pop("document_profile")
+    payload["actorRelationships"] = payload.pop("actor_relationships")
+    payload["mechanismRelationships"] = payload.pop("mechanism_relationships")
+    payload["glossaryTerms"] = payload.pop("glossary_terms")
+    payload["actors"][0]["actorType"] = payload["actors"][0].pop("actor_type")
+    payload["claims"][0]["claimType"] = payload["claims"][0].pop("claim_type")
+    payload["risks"][0]["tradeOff"] = payload["risks"][0].pop("trade_off")
+
+    client = FakeOpenAIClient([json.dumps(payload)])
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
+
+    assert result.passed
+    assert result.extract is not None
+    assert result.extract.actors[0].actor_type == "issuer"
+
+
+def test_adapter_moves_resource_like_actor_to_resources_without_changing_quote():
+    payload = _valid_payload()
+    payload["actors"].append(
+        {
+            "name": "Stablecoins",
+            "actor_type": "resource",
+            "role": "Reserve-backed token resource.",
+            "page": 1,
+            "quote": "This paper studies a reserve-backed stablecoin system.",
+        }
+    )
+
+    client = FakeOpenAIClient([json.dumps(payload)])
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
+
+    assert result.passed
+    assert result.extract is not None
+    assert [actor.name for actor in result.extract.actors] == ["Issuer"]
+    assert [resource.name for resource in result.extract.resources] == ["Stablecoins"]
+    assert result.extract.resources[0].quote == "This paper studies a reserve-backed stablecoin system."
 
 
 def test_build_section_extract_messages_include_required_context():
@@ -93,6 +195,17 @@ def test_malformed_json_retries_once():
     assert len(client.calls) == 2
 
 
+def test_transport_connection_failure_retries_before_validation(monkeypatch):
+    monkeypatch.setattr(doubleword.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(doubleword.random, "uniform", lambda _low, _high: 0)
+    client = FakeOpenAIClient([httpx.ConnectError("connect failed"), json.dumps(_valid_payload())])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True, max_attempts=1)
+
+    assert result.passed
+    assert len(client.calls) == 2
+
+
 def test_pydantic_validation_failure_retries_once():
     client = FakeOpenAIClient([json.dumps({"chunk_id": "chunk_001"}), json.dumps(_valid_payload())])
 
@@ -101,6 +214,66 @@ def test_pydantic_validation_failure_retries_once():
     assert result.passed
     assert result.retry_count == 1
     assert len(client.calls) == 2
+
+
+def test_extra_fields_remain_schema_failures():
+    payload = _valid_payload()
+    payload["unexpected"] = {"nested": "redacted"}
+    client = FakeOpenAIClient([json.dumps(payload), json.dumps(payload)])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
+
+    assert not result.passed
+    assert result.failure_category == "response_schema"
+    assert result.structural_diagnostic is not None
+    assert result.structural_diagnostic.failure_stage == "schema"
+    assert any(issue.path == "unexpected" and issue.issue == "extra field" for issue in result.schema_validation_issues)
+
+
+def test_failed_result_has_structural_diagnostic_statuses():
+    payload = _valid_payload()
+    payload["unexpected"] = {"nested": "redacted"}
+    client = FakeOpenAIClient([json.dumps(payload), json.dumps(payload)])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
+
+    assert not result.passed
+    assert result.structural_diagnostic is not None
+    assert result.structural_diagnostic.failure_stage == "schema"
+    assert response_schema_status(result) == "failed"
+    assert citation_validation_status(result) == "not run"
+
+
+def test_wrong_nested_types_report_sanitized_paths_and_types():
+    payload = _valid_payload()
+    payload["actors"][0]["page"] = "one"
+    payload["claims"] = {"statement": "not an array"}
+    client = FakeOpenAIClient([json.dumps(payload), json.dumps(payload)])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
+
+    assert not result.passed
+    assert result.failure_category == "response_schema"
+    issue_map = {issue.path: issue for issue in result.schema_validation_issues}
+    assert issue_map["actors.0.page"].expected_type == "integer"
+    assert issue_map["actors.0.page"].received_type == "string"
+    assert issue_map["claims"].expected_type == "array"
+    assert issue_map["claims"].received_type == "object"
+
+
+def test_truncated_completion_is_detected_before_json_parse():
+    client = FakeOpenAIClient([json.dumps(_valid_payload())[:80]], finish_reasons=["length"])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
+
+    assert not result.passed
+    assert result.failure_category == "truncated_completion"
+    assert result.structural_diagnostic is not None
+    assert result.structural_diagnostic.failure_stage == "transport"
+    assert result.structural_diagnostic.finish_reason == "length"
+    assert len(client.calls) == 1
+    assert response_schema_status(result) == "not run"
+    assert citation_validation_status(result) == "not run"
 
 
 def test_invalid_page_citation_is_rejected_after_retry():
@@ -334,6 +507,115 @@ def test_schema_failure_is_not_mislabeled_as_citation_failure():
     assert any(issue.expected_type == "integer" and issue.received_type == "string" for issue in result.schema_validation_issues)
 
 
+def test_legacy_missing_optional_diagnostic_renders_without_attribute_error(monkeypatch):
+    import app
+
+    fake_st = FakeStreamlit()
+    legacy_result = SimpleNamespace(
+        chunk_id="chunk_001",
+        extract=None,
+        error="legacy failure",
+        automatic_retry_count=0,
+        user_retry_count=0,
+        response_schema_validation_passed=False,
+        citation_validation_passed=False,
+        failure_category="response_schema",
+        schema_validation_issues=(),
+        passed=False,
+    )
+    fake_st.session_state = {
+        "section_map_results": [legacy_result],
+        "document_chunks": [_chunk()],
+    }
+    monkeypatch.setattr(app, "st", fake_st)
+
+    app._render_section_review()
+
+    assert any("chunk_001" in item for item in fake_st.markdowns)
+    assert any("response schema: failed" in item for item in fake_st.captions)
+
+
+def test_stale_analysis_state_is_cleared_without_uploaded_extraction(monkeypatch):
+    import app
+
+    fake_st = FakeStreamlit()
+    document = _document()
+    chunks = [_chunk("chunk_001")]
+    fake_st.session_state = {
+        "extracted_document": document,
+        "document_chunks": chunks,
+        "document_hash": "hash-a",
+        "extraction_status": "ready_for_analysis",
+        "uploaded_file_key": "short.pdf:123",
+        "analysis_cache_key": "old-cache",
+        "section_map_results": [
+            SimpleNamespace(
+                chunk_id="chunk_001",
+                extract=None,
+                error="APIConnectionError: Connection error.",
+                failure_category="transport",
+                passed=False,
+            )
+        ],
+        "merged_analysis": object(),
+        "analysis_status": "partial_failure",
+        "required_chunk_count": 1,
+    }
+    monkeypatch.setattr(app, "st", fake_st)
+
+    app._ensure_session_defaults()
+
+    assert fake_st.session_state["extracted_document"] is document
+    assert fake_st.session_state["document_chunks"] == chunks
+    assert fake_st.session_state["extraction_status"] == "ready_for_analysis"
+    assert fake_st.session_state["section_map_results"] == []
+    assert fake_st.session_state["merged_analysis"] is None
+    assert fake_st.session_state["analysis_status"] is None
+    assert fake_st.session_state["analysis_state_version"] == app.ANALYSIS_STATE_VERSION
+
+
+def test_internal_errors_are_not_mislabeled_as_provider_failures(monkeypatch):
+    def broken_extract(*_args, **_kwargs):
+        raise AttributeError("structural_diagnostic")
+
+    monkeypatch.setattr(doubleword, "doubleword_client_from_env", lambda settings: object())
+    monkeypatch.setattr(doubleword, "extract_section", broken_extract)
+
+    result = map_sections_through_doubleword([_chunk()], _pages(), _settings(), json_mode=True)[0]
+
+    assert not result.passed
+    assert result.failure_category == "internal_application_error"
+    assert result.structural_diagnostic is not None
+    assert result.structural_diagnostic.failure_stage == "internal_application_error"
+    assert response_schema_status(result) == "not run"
+    assert citation_validation_status(result) == "not run"
+
+
+def test_internal_error_result_statuses_are_not_run():
+    result = ExtractionJobResult(
+        chunk_id="chunk_001",
+        extract=None,
+        error="internal application error",
+        failure_category="internal_application_error",
+        structural_diagnostic=StructuralDiagnostic(failure_stage="internal_application_error"),
+    )
+
+    assert response_schema_status(result) == "not run"
+    assert citation_validation_status(result) == "not run"
+
+
+def test_json_mode_is_sent_on_automatic_schema_retry():
+    client = FakeOpenAIClient([json.dumps({"chunk_id": "chunk_001"}), json.dumps(_valid_payload())])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
+
+    assert result.passed
+    assert [call["response_format"] for call in client.calls] == [
+        {"type": "json_object"},
+        {"type": "json_object"},
+    ]
+
+
 def test_store_analysis_state_marks_partial_failure_until_all_chunks_pass():
     chunks = [_chunk("chunk_001"), _chunk("chunk_002")]
 
@@ -375,6 +657,21 @@ def test_partial_failure_warning_presentation_copy():
     assert display["message"] == "Section extraction partially completed"
     assert display["status"] == "1 of 2 sections passed"
     assert display["readiness"] == "Not ready for synthesis"
+
+
+def test_ready_for_synthesis_only_when_every_required_chunk_passes():
+    display = analysis_display_state(passed_count=0, required_count=2, partial_failure=True)
+
+    assert display["message"] == "Section extraction partially completed"
+    assert display["status"] == "0 of 2 sections passed"
+    assert display["readiness"] == "Not ready for synthesis"
+
+
+def test_duplicate_warning_prevention_has_single_persistent_partial_message():
+    display = analysis_display_state(passed_count=1, required_count=2, partial_failure=True)
+
+    warning_messages = [display["message"]]
+    assert warning_messages.count("Section extraction partially completed") == 1
 
 
 def test_citation_count_terms_are_consistent():
@@ -426,19 +723,47 @@ def test_actor_versus_resource_classification_is_preserved():
 
 
 class FakeOpenAIClient:
-    def __init__(self, responses):
+    def __init__(self, responses, finish_reasons=None):
         self.responses = list(responses)
+        self.finish_reasons = list(finish_reasons or [])
         self.calls = []
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
 
     def create(self, **kwargs):
         self.calls.append(kwargs)
         response = self.responses.pop(0)
+        finish_reason = self.finish_reasons.pop(0) if self.finish_reasons else "stop"
         if isinstance(response, Exception):
             raise response
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=response))]
+            choices=[SimpleNamespace(message=SimpleNamespace(content=response), finish_reason=finish_reason)]
         )
+
+
+class FakeStreamlit:
+    def __init__(self):
+        self.session_state = {}
+        self.captions = []
+        self.markdowns = []
+        self.writes = []
+
+    def expander(self, _label, **_kwargs):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        return False
+
+    def caption(self, value):
+        self.captions.append(str(value))
+
+    def markdown(self, value, **_kwargs):
+        self.markdowns.append(str(value))
+
+    def write(self, value):
+        self.writes.append(str(value))
 
 
 def _settings(*, max_parallel: int = 4, model: str = "doubleword-model") -> Settings:

@@ -98,6 +98,7 @@ def run_doubleword_analysis(
     json_mode: bool = True,
     existing_results: list[ExtractionJobResult] | None = None,
     retry_chunk_ids: set[str] | None = None,
+    max_attempts: int = 2,
     progress_callback: Callable[[int, int, str], None] | None = None,
     mapper: Callable[..., list[ExtractionJobResult]] = map_sections_through_doubleword,
 ) -> AnalysisPipelineResult:
@@ -108,6 +109,7 @@ def run_doubleword_analysis(
         settings,
         json_mode=json_mode,
         retry_chunk_ids=retry_chunk_ids,
+        max_attempts=max_attempts,
         progress_callback=progress_callback,
     )
     map_results = _merge_retry_results(existing_results or [], new_results, retry_chunk_ids)

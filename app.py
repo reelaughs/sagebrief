@@ -14,7 +14,10 @@ if str(SRC) not in sys.path:
 load_dotenv(ROOT / ".env", override=False)
 
 from sagebrief.config import Settings
-from sagebrief.integrations.doubleword import SECTION_EXTRACT_PROMPT_VERSION, sanitize_provider_error
+from sagebrief.integrations.doubleword import (
+    SECTION_EXTRACT_PROMPT_VERSION,
+    sanitize_provider_error,
+)
 from sagebrief.merge import analysis_counts
 from sagebrief.pdf import MAX_PDF_BYTES, PDFValidationError
 from sagebrief.pipeline import (
@@ -23,17 +26,16 @@ from sagebrief.pipeline import (
     extract_upload_to_pipeline,
     load_validated_fixture,
     run_doubleword_analysis,
-    store_briefing_state,
     store_analysis_state,
     store_extraction_state,
 )
-from sagebrief.synthesis import synthesize_briefing_with_kimi
 from sagebrief.ui.render import render_briefing
 from sagebrief.validation import BriefingValidationError
 
 
 FIXTURE_PATH = ROOT / "tests" / "fixtures" / "valid_briefing.json"
 MINIMAL_PDF_PATH = ROOT / "tests" / "fixtures" / "minimal.pdf"
+ANALYSIS_STATE_VERSION = "stage3_transport_runtime_fix_v1"
 
 
 def main() -> None:
@@ -202,8 +204,6 @@ def _render_analysis_controls(extracted_document, document_chunks: list) -> None
             retry_label = _retry_failed_label(failed_chunks)
             if st.button(retry_label):
                 _run_analysis(extracted_document, document_chunks, settings, retry_chunk_ids=set(failed_chunks))
-        if st.button("Generate briefing"):
-            _run_synthesis(extracted_document, settings)
         if st.button("Run analysis again"):
             st.session_state["confirm_replace_analysis"] = True
         if st.session_state.get("confirm_replace_analysis"):
@@ -243,34 +243,13 @@ def _run_analysis(extracted_document, document_chunks: list, settings: Settings,
             progress_callback=update_progress,
         )
         store_analysis_state(st.session_state, result)
-        if result.ready_for_synthesis:
-            progress.success("Section extraction complete.")
-        else:
-            progress.warning("Section extraction partially completed.")
+        st.session_state["analysis_state_version"] = ANALYSIS_STATE_VERSION
+        progress.empty()
         _render_analysis_summary()
         _render_section_review()
     except Exception as exc:
         progress.empty()
         st.error(sanitize_provider_error(exc))
-
-
-def _run_synthesis(extracted_document, settings: Settings) -> None:
-    merged = st.session_state.get("merged_analysis")
-    if merged is None:
-        st.error("Run section analysis before synthesis.")
-        return
-    with st.spinner("Generating source-grounded briefing..."):
-        try:
-            result = synthesize_briefing_with_kimi(
-                document=extracted_document,
-                merged=merged,
-                settings=settings,
-                schema_path=ROOT / "schema" / "briefing.schema.json",
-            )
-            store_briefing_state(st.session_state, result.briefing)
-            st.success("Briefing generated.")
-        except Exception as exc:
-            st.error(sanitize_provider_error(exc))
 
 
 def _render_analysis_summary() -> None:
@@ -312,43 +291,93 @@ def _render_analysis_summary() -> None:
         st.markdown(f"**Status:** {display_state['status']}")
 
 
+def _response_schema_status(result) -> str:
+    if bool(_result_attr(result, "response_schema_validation_passed", False)):
+        return "passed"
+    category = _result_attr(result, "failure_category", None)
+    if category in {"internal_application_error", "transport", "truncated_completion", "json_parse"}:
+        return "not run"
+    return "failed"
+
+
+def _citation_validation_status(result) -> str:
+    if bool(_result_attr(result, "citation_validation_passed", False)):
+        return "passed"
+    category = _result_attr(result, "failure_category", None)
+    if category in {
+        "internal_application_error",
+        "transport",
+        "truncated_completion",
+        "json_parse",
+        "response_schema",
+    }:
+        return "not run"
+    return "failed"
+
+
 def _render_section_review() -> None:
     map_results = st.session_state.get("section_map_results") or []
     with st.expander("Section extraction review"):
         st.caption("Intermediate extraction - final narrative not yet synthesized.")
         for result in map_results:
-            chunk = _chunk_by_id(result.chunk_id)
+            chunk_id = _result_attr(result, "chunk_id", "unknown_chunk")
+            chunk = _chunk_by_id(chunk_id)
             page_range = _page_range_label(chunk.pages if chunk else [])
-            status = "pass" if result.passed else "fail"
-            st.markdown(f"**{result.chunk_id}** | {page_range} | {status}")
+            status = "pass" if _result_passed(result) else "fail"
+            st.markdown(f"**{chunk_id}** | {page_range} | {status}")
             st.caption(
-                f"response schema: {'passed' if result.response_schema_validation_passed else 'failed'} | "
-                f"citation validation: {'passed' if result.citation_validation_passed else 'failed'} | "
-                f"initial requests: 1 | automatic retries: {result.automatic_retry_count} | "
-                f"explicit user retries: {result.user_retry_count}"
+                f"response schema: {_response_schema_status(result)} | "
+                f"citation validation: {_citation_validation_status(result)} | "
+                f"initial requests: 1 | automatic retries: {_result_attr(result, 'automatic_retry_count', 0)} | "
+                f"explicit user retries: {_result_attr(result, 'user_retry_count', 0)}"
             )
-            if result.failure_category:
-                st.caption("failure category: " + result.failure_category.replace("_", " "))
-            if result.schema_validation_issues:
-                st.markdown("Schema validation details")
-                for issue in result.schema_validation_issues[:8]:
-                    st.caption(
-                        f"{issue.path}: {issue.issue}; expected {issue.expected_type}; "
-                        f"received {issue.received_type}"
-                    )
-            if result.extract is not None:
-                counts = _section_counts(result.extract)
+            failure_category = _result_attr(result, "failure_category", None)
+            if failure_category:
+                st.caption("failure category: " + failure_category.replace("_", " "))
+            if _result_attr(result, "schema_validation_issues", ()) or _result_attr(result, "structural_diagnostic", None) is not None:
+                with st.expander(f"Development diagnostics for {chunk_id}"):
+                    _render_structural_diagnostic(result)
+            extract = _result_attr(result, "extract", None)
+            if extract is not None:
+                counts = _section_counts(extract)
                 st.write(
                     " | ".join(
                         f"{name}: {count}" for name, count in counts.items() if count
                     )
                     or "No extracted items."
                 )
-                preview = _section_preview(result.extract)
+                preview = _section_preview(extract)
                 if preview:
                     st.caption(preview)
-            elif result.error:
-                st.caption("error: " + result.error)
+            else:
+                error = _result_attr(result, "error", None)
+                if error:
+                    st.caption("error: " + error)
+
+
+def _render_structural_diagnostic(result) -> None:
+    diagnostic = _result_attr(result, "structural_diagnostic", None)
+    if diagnostic is not None:
+        st.caption(f"failure stage: {diagnostic.failure_stage}")
+        st.caption(f"JSON mode requested: {'yes' if diagnostic.json_mode_requested else 'no'}")
+        if diagnostic.finish_reason:
+            st.caption(f"finish reason: {diagnostic.finish_reason}")
+        if diagnostic.top_level_keys:
+            st.caption("top-level keys: " + ", ".join(diagnostic.top_level_keys))
+        if diagnostic.normalized_top_level_keys:
+            st.caption("normalized top-level keys: " + ", ".join(diagnostic.normalized_top_level_keys))
+        entries = diagnostic.normalized_fields or diagnostic.fields
+        for entry in entries[:24]:
+            keys = f"; keys: {', '.join(entry.keys)}" if entry.keys else ""
+            st.caption(f"{entry.path}: {entry.json_type}{keys}")
+    issues = _result_attr(result, "schema_validation_issues", ()) or (diagnostic.schema_issues if diagnostic else ())
+    if issues:
+        st.markdown("Schema validation details")
+        for issue in issues[:12]:
+            st.caption(
+                f"{issue.path}: {issue.issue}; expected {issue.expected_type}; "
+                f"received {issue.received_type}"
+            )
 
 
 def _section_counts(extract) -> dict[str, int]:
@@ -407,7 +436,11 @@ def _page_range_label(pages: list[int]) -> str:
 
 
 def _failed_chunk_ids() -> list[str]:
-    return [result.chunk_id for result in st.session_state.get("section_map_results") or [] if not result.passed]
+    return [
+        _result_attr(result, "chunk_id", "")
+        for result in st.session_state.get("section_map_results") or []
+        if _result_attr(result, "chunk_id", "") and not _result_passed(result)
+    ]
 
 
 def _retry_failed_label(failed_chunks: list[str]) -> str:
@@ -439,6 +472,8 @@ def _ensure_session_defaults() -> None:
     st.session_state.setdefault("required_chunk_count", 0)
     st.session_state.setdefault("briefing", None)
     st.session_state.setdefault("synthesis_status", None)
+    _clear_incompatible_analysis_state()
+    st.session_state.setdefault("analysis_state_version", ANALYSIS_STATE_VERSION)
 
 
 def _upload_key(uploaded_file) -> str:
@@ -467,6 +502,38 @@ def _clear_extraction_state() -> None:
     st.session_state["required_chunk_count"] = 0
     st.session_state["briefing"] = None
     st.session_state["synthesis_status"] = None
+
+
+def _clear_analysis_state() -> None:
+    st.session_state["analysis_cache_key"] = None
+    st.session_state["section_map_results"] = []
+    st.session_state["merged_analysis"] = None
+    st.session_state["analysis_status"] = None
+    st.session_state["confirm_replace_analysis"] = False
+    st.session_state["briefing"] = None
+    st.session_state["synthesis_status"] = None
+    st.session_state["analysis_state_version"] = ANALYSIS_STATE_VERSION
+
+
+def _clear_incompatible_analysis_state() -> None:
+    results = st.session_state.get("section_map_results") or []
+    has_analysis = bool(results) or st.session_state.get("merged_analysis") is not None
+    if has_analysis and st.session_state.get("analysis_state_version") != ANALYSIS_STATE_VERSION:
+        _clear_analysis_state()
+        return
+    if results and any(_result_attr(result, "chunk_id", None) is None for result in results):
+        _clear_analysis_state()
+
+
+def _result_attr(result, name: str, default):
+    return getattr(result, name, default)
+
+
+def _result_passed(result) -> bool:
+    try:
+        return bool(getattr(result, "passed"))
+    except Exception:
+        return False
 
 
 if __name__ == "__main__":
