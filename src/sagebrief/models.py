@@ -26,6 +26,14 @@ class PageText(SageBriefModel):
     text: str
     char_count: int = Field(ge=0)
 
+    @property
+    def page_number(self) -> int:
+        return self.page
+
+    @property
+    def character_count(self) -> int:
+        return self.char_count
+
     @model_validator(mode="after")
     def char_count_matches_text(self) -> "PageText":
         if self.char_count != len(self.text):
@@ -38,6 +46,10 @@ class ExtractedDocument(SageBriefModel):
     page_count: int = Field(ge=1, le=60)
     total_chars: int = Field(ge=1, le=120_000)
     pages: list[PageText] = Field(min_length=1, max_length=60)
+
+    @property
+    def total_character_count(self) -> int:
+        return self.total_chars
 
     @model_validator(mode="after")
     def page_metadata_is_consistent(self) -> "ExtractedDocument":
@@ -58,10 +70,32 @@ class TextChunk(SageBriefModel):
     text: str = Field(min_length=1)
     char_count: int = Field(ge=1)
 
+    @property
+    def chunk_id(self) -> str:
+        return self.id
+
+    @property
+    def page_numbers(self) -> list[int]:
+        return list(self.pages)
+
+    @property
+    def page_start(self) -> int:
+        return min(self.pages)
+
+    @property
+    def page_end(self) -> int:
+        return max(self.pages)
+
+    @property
+    def character_count(self) -> int:
+        return self.char_count
+
     @model_validator(mode="after")
     def char_count_matches_text(self) -> "TextChunk":
         if self.char_count != len(self.text):
             raise ValueError("char_count must equal len(text)")
+        if any(page < 1 for page in self.pages):
+            raise ValueError("pages must be one-based")
         return self
 
 
