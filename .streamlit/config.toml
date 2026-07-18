@@ -2,6 +2,9 @@
 address = "0.0.0.0"
 port = 8501
 maxUploadSize = 20
+headless = true
+enableCORS = false
+enableXsrfProtection = false
 
 [browser]
 gatherUsageStats = false

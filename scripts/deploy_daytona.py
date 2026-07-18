@@ -44,6 +44,48 @@ DEFAULTED_ENV = {
     "MAX_PARALLEL_EXTRACTIONS": str(DEFAULT_MAX_PARALLEL_EXTRACTIONS),
 }
 
+STOP_PORT_SCRIPT = r"""python - <<'PY'
+import os
+import signal
+from pathlib import Path
+
+target_port = 8501
+inodes = set()
+for table in (Path('/proc/net/tcp'), Path('/proc/net/tcp6')):
+    if not table.exists():
+        continue
+    for line in table.read_text().splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 10:
+            continue
+        local = parts[1]
+        port = int(local.rsplit(':', 1)[1], 16)
+        if port == target_port:
+            inodes.add(parts[9])
+
+pids = set()
+for proc in Path('/proc').iterdir():
+    if not proc.name.isdigit():
+        continue
+    fd_dir = proc / 'fd'
+    if not fd_dir.exists():
+        continue
+    for fd in fd_dir.iterdir():
+        try:
+            link = os.readlink(fd)
+        except OSError:
+            continue
+        if link.startswith('socket:[') and link[8:-1] in inodes:
+            pids.add(int(proc.name))
+
+for pid in pids:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+print(f'killed {len(pids)} process(es) on port {target_port}')
+PY"""
+
 INCLUDE_FILES = (
     "app.py",
     "requirements.txt",
@@ -113,7 +155,7 @@ def main() -> None:
         )
         _exec_checked(
             sandbox,
-            "sh -lc 'pkill -f \"streamlit run app.py\" || true'",
+            STOP_PORT_SCRIPT,
             "stop previous Streamlit",
             timeout=30,
             allow_failure=True,
