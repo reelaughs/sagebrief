@@ -1,0 +1,288 @@
+{
+  "schema_version": "1.0.0",
+  "briefing_id": "brief_abc123def456",
+  "generated_at": "2026-07-18T00:00:00Z",
+  "document": {
+    "filename": "minimal.pdf",
+    "title": "SageBrief Stablecoin Fixture",
+    "domain": "stablecoin",
+    "document_type": "fixture brief",
+    "purpose": "Provide a deterministic stablecoin system document for local SageBrief validation tests.",
+    "language": "en",
+    "page_count": 2
+  },
+  "template": {
+    "id": "stablecoin_system",
+    "label": "Stablecoin System",
+    "selection_reason": "The source document describes stablecoin actors, reserves, peg support, and redemption."
+  },
+  "overview": {
+    "one_sentence": "The fixture describes a simple stablecoin system backed by reserves and redemption rights.",
+    "executive_summary": "The document frames a stablecoin as an issuer-led system where users deposit cash, receive tokens, rely on custodians for reserve backing, and may redeem tokens when leaving the system. It also describes market makers as price stabilizers and identifies liquidity stress as a risk that can weaken redemption and the peg.",
+    "why_it_matters": "The fixture keeps every displayed claim tied to short page quotes for deterministic validation.",
+    "citation_ids": ["ev_001", "ev_002", "ev_005"]
+  },
+  "actors": [
+    {
+      "id": "actor_01",
+      "name": "Issuer",
+      "actor_type": "issuer",
+      "role": "Creates stablecoin tokens when users deposit cash reserves into the system.",
+      "incentives": "Issue tokens",
+      "citation_ids": ["ev_001"]
+    },
+    {
+      "id": "actor_02",
+      "name": "Custodian",
+      "actor_type": "custodian",
+      "role": "Holds reserve assets that support redemption at par for token holders.",
+      "incentives": "Hold reserves",
+      "citation_ids": ["ev_002"]
+    },
+    {
+      "id": "actor_03",
+      "name": "Market maker",
+      "actor_type": "market_maker",
+      "role": "Helps keep the stablecoin token price close to one dollar in trading markets.",
+      "incentives": "Stabilize price",
+      "citation_ids": ["ev_003"]
+    },
+    {
+      "id": "actor_04",
+      "name": "User",
+      "actor_type": "user",
+      "role": "Redeems tokens for cash when exiting the fixture stablecoin system.",
+      "incentives": "Use tokens",
+      "citation_ids": ["ev_004"]
+    }
+  ],
+  "claims": [
+    {
+      "id": "claim_01",
+      "statement": "Token creation follows user cash deposits into reserves.",
+      "claim_type": "mechanistic",
+      "importance": "high",
+      "qualification": "The fixture states this as a simplified flow.",
+      "citation_ids": ["ev_001"]
+    },
+    {
+      "id": "claim_02",
+      "statement": "Reserve custody supports redemption at par.",
+      "claim_type": "descriptive",
+      "importance": "high",
+      "qualification": "The fixture does not describe reserve composition.",
+      "citation_ids": ["ev_002"]
+    },
+    {
+      "id": "claim_03",
+      "statement": "Liquidity stress can weaken the peg by slowing redemption.",
+      "claim_type": "mechanistic",
+      "importance": "medium",
+      "qualification": "The fixture does not quantify the stress threshold.",
+      "citation_ids": ["ev_005"]
+    }
+  ],
+  "mechanism": {
+    "title": "Fixture mint and redeem flow",
+    "summary": "Users provide cash to the issuer, tokens are created, custodians hold reserve assets, market makers support the trading price, and users can redeem tokens for cash when they exit.",
+    "nodes": [
+      {
+        "id": "node_01",
+        "label": "User deposit",
+        "node_type": "input",
+        "description": "Users deposit cash into the system."
+      },
+      {
+        "id": "node_02",
+        "label": "Token issuance",
+        "node_type": "process",
+        "description": "Issuer creates stablecoin tokens."
+      },
+      {
+        "id": "node_03",
+        "label": "Reserve custody",
+        "node_type": "control",
+        "description": "Custodian holds backing assets."
+      },
+      {
+        "id": "node_04",
+        "label": "Redemption",
+        "node_type": "output",
+        "description": "Users redeem tokens for cash."
+      }
+    ],
+    "edges": [
+      {
+        "id": "edge_01",
+        "from_id": "node_01",
+        "to_id": "node_02",
+        "relation": "enables",
+        "label": "Deposits enable issuance",
+        "citation_ids": ["ev_001"]
+      },
+      {
+        "id": "edge_02",
+        "from_id": "node_03",
+        "to_id": "node_04",
+        "relation": "enables",
+        "label": "Reserves support redemption",
+        "citation_ids": ["ev_002", "ev_004"]
+      }
+    ],
+    "citation_ids": ["ev_001", "ev_002", "ev_004"]
+  },
+  "evidence": [
+    {
+      "id": "ev_001",
+      "page": 1,
+      "section": "Minting",
+      "quote": "The issuer creates tokens when users deposit cash reserves."
+    },
+    {
+      "id": "ev_002",
+      "page": 1,
+      "section": "Reserve backing",
+      "quote": "Custodians hold reserve assets that support redemption at par."
+    },
+    {
+      "id": "ev_003",
+      "page": 1,
+      "section": "Peg support",
+      "quote": "Market makers help keep the token price close to one dollar."
+    },
+    {
+      "id": "ev_004",
+      "page": 2,
+      "section": "Redemption",
+      "quote": "Users redeem tokens for cash when they exit the system."
+    },
+    {
+      "id": "ev_005",
+      "page": 2,
+      "section": "Liquidity risk",
+      "quote": "Liquidity stress can slow redemption and weaken the peg."
+    },
+    {
+      "id": "ev_006",
+      "page": 2,
+      "section": "Uncertainty",
+      "quote": "The paper does not quantify all run scenarios."
+    }
+  ],
+  "assumptions": [
+    {
+      "id": "assumption_01",
+      "statement": "The simplified system assumes reserves can support redemption at par.",
+      "status": "explicit",
+      "implication": "Reserve custody becomes central to confidence in redemption.",
+      "citation_ids": ["ev_002"]
+    }
+  ],
+  "risks": [
+    {
+      "id": "risk_01",
+      "title": "Liquidity stress",
+      "description": "Liquidity stress can slow redemptions and weaken the peg.",
+      "category": "liquidity",
+      "likelihood": "not_stated",
+      "impact": "medium",
+      "trade_off": "Fast redemption depends on available liquidity.",
+      "mitigation": "Maintain enough liquid reserves for exits.",
+      "citation_ids": ["ev_005"]
+    },
+    {
+      "id": "risk_02",
+      "title": "Unquantified runs",
+      "description": "The fixture leaves run scenarios unquantified.",
+      "category": "market",
+      "likelihood": "not_stated",
+      "impact": "not_stated",
+      "trade_off": "Simplicity leaves less stress-test detail.",
+      "mitigation": "Flag the uncertainty for discussion.",
+      "citation_ids": ["ev_006"]
+    }
+  ],
+  "metrics": [
+    {
+      "id": "metric_01",
+      "name": "Par redemption",
+      "definition": "Redemption is described as being supported at par by reserve assets.",
+      "value": "par",
+      "unit": null,
+      "methodology": null,
+      "citation_ids": ["ev_002"]
+    }
+  ],
+  "uncertainties": [
+    {
+      "id": "uncertainty_01",
+      "issue": "Run scenario severity is not quantified.",
+      "why_uncertain": "The fixture states that not all run scenarios are quantified.",
+      "decision_relevance": "Readers should not infer stress-test coverage beyond the source.",
+      "citation_ids": ["ev_006"]
+    }
+  ],
+  "glossary": [
+    {
+      "term": "Issuer",
+      "definition": "The party that creates tokens after users deposit cash reserves.",
+      "citation_ids": ["ev_001"]
+    },
+    {
+      "term": "Custodian",
+      "definition": "The party holding reserve assets that support par redemption.",
+      "citation_ids": ["ev_002"]
+    },
+    {
+      "term": "Market maker",
+      "definition": "A trading participant that helps keep the token price close to one dollar.",
+      "citation_ids": ["ev_003"]
+    },
+    {
+      "term": "Liquidity stress",
+      "definition": "A condition that can slow redemption and weaken the peg.",
+      "citation_ids": ["ev_005"]
+    }
+  ],
+  "discussion_questions": [
+    {
+      "id": "question_01",
+      "question": "What reserve assets would be needed to support redemption at par?",
+      "rationale": "Reserve custody is the stated basis for par redemption in the fixture.",
+      "citation_ids": ["ev_002"]
+    },
+    {
+      "id": "question_02",
+      "question": "How should the issuer respond if liquidity stress slows exits?",
+      "rationale": "The source links liquidity stress to slower redemption and peg weakness.",
+      "citation_ids": ["ev_005"]
+    },
+    {
+      "id": "question_03",
+      "question": "Which market maker actions are most important for price stability?",
+      "rationale": "Market makers are described as helping keep the token near one dollar.",
+      "citation_ids": ["ev_003"]
+    },
+    {
+      "id": "question_04",
+      "question": "What information is missing about possible run scenarios?",
+      "rationale": "The fixture explicitly says not all run scenarios are quantified.",
+      "citation_ids": ["ev_006"]
+    },
+    {
+      "id": "question_05",
+      "question": "How does user redemption shape confidence in the stablecoin system?",
+      "rationale": "Users are described as redeeming tokens for cash when exiting.",
+      "citation_ids": ["ev_004"]
+    }
+  ],
+  "validation": {
+    "schema_valid": true,
+    "citation_ids_valid": true,
+    "quotes_verified": true,
+    "doubleword_status": "not_run",
+    "synthesis_provider": "ai&",
+    "synthesis_model": "moonshotai/kimi-k2.7-code",
+    "warnings": []
+  }
+}
