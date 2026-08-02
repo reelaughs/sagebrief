@@ -10,11 +10,13 @@ from typing import Any, Callable, Literal
 
 import httpx
 from openai import APIConnectionError, APITimeoutError, BadRequestError, OpenAI
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from ..chunking import chunk_page_text_map
 from ..config import Settings
+from ..evidence_registry import EvidencePassage, build_evidence_registry, registry_by_id
 from ..models import PageText, SectionExtract, TextChunk
-from ..section_validation import SectionExtractValidationError, validate_section_extract
+from ..section_validation import CitationGroundingDiagnostic, SectionExtractValidationError, validate_section_extract
 from .aiand import ModelUnavailableError, ProviderConfigError
 
 
@@ -51,6 +53,7 @@ KEY_ALIASES = {
     "whyUncertain": "why_uncertain",
     "structureSummary": "structure_summary",
     "documentType": "document_type",
+    "evidenceIds": "evidence_ids",
 }
 
 EXTRACTION_TASKS: tuple[tuple[str, str], ...] = (
@@ -108,12 +111,118 @@ class StructuralDiagnostic:
     finish_reason: str | None = None
     json_mode_requested: bool = True
     error: str | None = None
+    citation_failures: tuple[CitationGroundingDiagnostic, ...] = ()
 
 
 @dataclass(frozen=True)
 class ChatCompletionPayload:
     content: str
     finish_reason: str | None
+
+
+PROVIDER_MODEL_CONFIG = ConfigDict(extra="forbid")
+
+
+class ProviderModel(BaseModel):
+    model_config = PROVIDER_MODEL_CONFIG
+
+
+class ProviderEvidenceMixin(ProviderModel):
+    evidence_ids: list[str] = Field(min_length=1)
+
+    @field_validator("evidence_ids")
+    @classmethod
+    def evidence_ids_are_unique(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("evidence_ids must be unique")
+        return value
+
+
+class ProviderDocumentProfile(ProviderEvidenceMixin):
+    document_type: str = Field(min_length=2, max_length=80)
+    purpose: str = Field(min_length=20, max_length=600)
+    structure_summary: str = Field(min_length=10, max_length=800)
+
+
+class ProviderActor(ProviderEvidenceMixin):
+    name: str = Field(min_length=1, max_length=120)
+    actor_type: str = Field(min_length=2, max_length=80)
+    role: str = Field(min_length=10, max_length=400)
+
+
+class ProviderResource(ProviderEvidenceMixin):
+    name: str = Field(min_length=1, max_length=120)
+    entity_type: str = Field(min_length=2, max_length=80)
+    description: str = Field(min_length=5, max_length=400)
+
+
+class ProviderClaim(ProviderEvidenceMixin):
+    statement: str = Field(min_length=15, max_length=600)
+    claim_type: str = Field(min_length=2, max_length=80)
+
+
+class ProviderMechanism(ProviderEvidenceMixin):
+    label: str = Field(min_length=2, max_length=120)
+    relation: str = Field(min_length=2, max_length=80)
+
+
+class ProviderAssumption(ProviderEvidenceMixin):
+    statement: str = Field(min_length=5, max_length=500)
+
+
+class ProviderRisk(ProviderEvidenceMixin):
+    title: str = Field(min_length=3, max_length=160)
+    description: str = Field(min_length=5, max_length=500)
+    trade_off: str | None = Field(default=None, min_length=5, max_length=500)
+
+
+class ProviderMetric(ProviderEvidenceMixin):
+    name: str = Field(min_length=2, max_length=160)
+    definition: str = Field(min_length=5, max_length=500)
+    value: str | None = Field(default=None, min_length=1, max_length=160)
+    unit: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class ProviderUncertainty(ProviderEvidenceMixin):
+    issue: str = Field(min_length=3, max_length=240)
+    why_uncertain: str = Field(min_length=5, max_length=500)
+
+
+class ProviderGlossaryTerm(ProviderEvidenceMixin):
+    term: str = Field(min_length=1, max_length=120)
+    definition: str = Field(min_length=5, max_length=500)
+
+
+class ProviderRelationship(ProviderEvidenceMixin):
+    source: str = Field(min_length=1, max_length=160)
+    target: str = Field(min_length=1, max_length=160)
+    relationship: str = Field(min_length=2, max_length=160)
+
+
+class ProviderEvidenceSelection(ProviderEvidenceMixin):
+    pass
+
+
+class ProviderSectionExtract(ProviderModel):
+    chunk_id: str = Field(pattern=r"^chunk_[0-9]{3}$")
+    pages: list[int] = Field(min_length=1)
+    document_profile: ProviderDocumentProfile | None = None
+    actors: list[ProviderActor] = Field(default_factory=list)
+    resources: list[ProviderResource] = Field(default_factory=list)
+    actor_relationships: list[ProviderRelationship] = Field(default_factory=list)
+    claims: list[ProviderClaim] = Field(default_factory=list)
+    mechanisms: list[ProviderMechanism] = Field(default_factory=list)
+    mechanism_relationships: list[ProviderRelationship] = Field(default_factory=list)
+    evidence: list[ProviderEvidenceSelection] = Field(default_factory=list)
+    assumptions: list[ProviderAssumption] = Field(default_factory=list)
+    risks: list[ProviderRisk] = Field(default_factory=list)
+    metrics: list[ProviderMetric] = Field(default_factory=list)
+    uncertainties: list[ProviderUncertainty] = Field(default_factory=list)
+    glossary_terms: list[ProviderGlossaryTerm] = Field(default_factory=list)
+
+
+class ProviderEvidenceResolutionError(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -128,6 +237,7 @@ class ExtractionJobResult:
     failure_category: str | None = None
     schema_validation_issues: tuple[SchemaValidationIssue, ...] = ()
     structural_diagnostic: StructuralDiagnostic | None = None
+    citation_failures: tuple[CitationGroundingDiagnostic, ...] = ()
     task: str = "section_extract"
 
     @property
@@ -319,7 +429,12 @@ def extract_section(
     json_mode: bool,
     max_attempts: int = 2,
 ) -> ExtractionJobResult:
-    messages = build_section_extract_messages(chunk, strict_json_only=not json_mode)
+    evidence_registry = build_evidence_registry(chunk)
+    messages = build_section_extract_messages(
+        chunk,
+        evidence_registry=evidence_registry,
+        strict_json_only=not json_mode,
+    )
 
     for attempt in range(max(1, max_attempts)):
         raw_data: dict[str, Any] | None = None
@@ -349,7 +464,7 @@ def extract_section(
                     structural_diagnostic=diagnostic,
                 )
             raw_data = parse_provider_json_object(completion.content)
-            data = adapt_provider_section_payload(raw_data)
+            data = adapt_provider_section_payload(raw_data, evidence_registry=evidence_registry, chunk=chunk)
             diagnostic = structural_diagnostic(
                 raw_data=raw_data,
                 normalized_data=data,
@@ -409,6 +524,31 @@ def extract_section(
                 schema_validation_issues=schema_issues,
                 structural_diagnostic=diagnostic,
             )
+        except ProviderEvidenceResolutionError as exc:
+            diagnostic = structural_diagnostic(
+                raw_data=raw_data,
+                normalized_data=data,
+                failure_stage="schema",
+                finish_reason=completion.finish_reason if completion is not None else None,
+                json_mode_requested=json_mode,
+                error=sanitize_provider_error(exc),
+            )
+            if attempt < max_attempts - 1:
+                messages = _retry_messages(
+                    messages,
+                    "The previous response referenced an invalid evidence_id. Select only supplied evidence_ids.",
+                )
+                continue
+            return ExtractionJobResult(
+                chunk_id=chunk.id,
+                extract=None,
+                error=sanitize_provider_error(exc),
+                automatic_retry_count=attempt,
+                response_schema_validation_passed=False,
+                citation_validation_passed=False,
+                failure_category="response_schema",
+                structural_diagnostic=diagnostic,
+            )
         except SectionExtractValidationError as exc:
             diagnostic = structural_diagnostic(
                 raw_data=raw_data,
@@ -417,11 +557,13 @@ def extract_section(
                 finish_reason=completion.finish_reason if completion is not None else None,
                 json_mode_requested=json_mode,
                 error="citation validation failed",
+                citation_failures=exc.failures,
             )
             if attempt < max_attempts - 1:
                 messages = _retry_messages(
                     messages,
-                    "The previous response failed citation validation: " + str(exc),
+                    "The previous response failed citation validation. Copy only exact contiguous quotations "
+                    "from the cited chunk pages; do not paraphrase, use ellipses, or join non-contiguous spans.",
                 )
                 continue
             return ExtractionJobResult(
@@ -433,6 +575,7 @@ def extract_section(
                 citation_validation_passed=False,
                 failure_category="citation_validation",
                 structural_diagnostic=diagnostic,
+                citation_failures=exc.failures,
             )
         except BadRequestError:
             if json_mode:
@@ -452,8 +595,11 @@ def extract_section(
 def build_section_extract_messages(
     chunk: TextChunk,
     *,
+    evidence_registry: list[EvidencePassage] | None = None,
     strict_json_only: bool,
 ) -> list[dict[str, str]]:
+    validate_request_chunk_context(chunk)
+    evidence_registry = evidence_registry or build_evidence_registry(chunk)
     json_mode_line = "Return a JSON object only." if strict_json_only else "Use JSON mode and return one object."
     return [
         {
@@ -462,7 +608,11 @@ def build_section_extract_messages(
                 "You are SageBrief's stablecoin section extractor. Extract only from the supplied text. "
                 "Do not use outside knowledge. Omit anything unsupported by the supplied text. "
                 "Do not generate discussion questions. Preserve exact page-marker grounding. "
-                "Every important item must include its cited page and a short verbatim quote from that page. "
+                "Every important item must cite one or more supplied evidence_ids. Never generate quotation "
+                "text. Never generate page numbers. Never invent an evidence_id. Select the smallest passage "
+                "that directly supports the item. Omit unsupported items. Do not combine non-contiguous "
+                "evidence into one citation; cite multiple evidence_ids when multiple contiguous passages "
+                "are needed. "
                 "Use not_stated instead of guessing when a requested detail is absent. "
                 "Keep the JSON compact: prefer the most important supported items and return no more than "
                 "eight items in any one array. "
@@ -477,22 +627,23 @@ def build_section_extract_messages(
                 f"Chunk pages: {chunk.pages!r}\n\n"
                 "Extract document profile, actors and roles, actor/resource relationships, claims, "
                 "mechanism steps and directed relationships, assumptions, evidence, risks and trade-offs, "
-                "metrics and definitions, uncertainties, glossary terms, supporting quotations, and page numbers.\n\n"
+                "metrics and definitions, uncertainties, glossary terms, and supporting evidence IDs.\n\n"
                 "Return an object matching this shape exactly. Arrays may be empty, but any candidate item "
-                "must include page and exact source quote. page values must be one of the supplied chunk pages. "
+                "must include evidence_ids selected from the supplied registry. Do not include page or quote "
+                "fields in semantic items. Do not invent IDs. Do not include unsupported items. "
                 "Do not include fields that are not shown in these examples. Candidate object examples: "
-                'actors [{"name":"","actor_type":"","role":"","page":1,"quote":""}], '
-                'resources [{"name":"","entity_type":"","description":"","page":1,"quote":""}], '
-                'actor_relationships [{"source":"","target":"","relationship":"","page":1,"quote":""}], '
-                'claims [{"statement":"","claim_type":"","page":1,"quote":""}], '
-                'mechanisms [{"label":"","relation":"","page":1,"quote":""}], '
-                'mechanism_relationships [{"source":"","target":"","relationship":"","page":1,"quote":""}], '
-                'evidence [{"page":1,"quote":""}], '
-                'assumptions [{"statement":"","page":1,"quote":""}], '
-                'risks [{"title":"","description":"","trade_off":null,"page":1,"quote":""}], '
-                'metrics [{"name":"","definition":"","value":null,"unit":null,"page":1,"quote":""}], '
-                'uncertainties [{"issue":"","why_uncertain":"","page":1,"quote":""}], '
-                'glossary_terms [{"term":"","definition":"","page":1,"quote":""}]. '
+                'actors [{"name":"","actor_type":"","role":"","evidence_ids":["evidence_chunk_001_0001"]}], '
+                'resources [{"name":"","entity_type":"","description":"","evidence_ids":["evidence_chunk_001_0001"]}], '
+                'actor_relationships [{"source":"","target":"","relationship":"","evidence_ids":["evidence_chunk_001_0001"]}], '
+                'claims [{"statement":"","claim_type":"","evidence_ids":["evidence_chunk_001_0001"]}], '
+                'mechanisms [{"label":"","relation":"","evidence_ids":["evidence_chunk_001_0001"]}], '
+                'mechanism_relationships [{"source":"","target":"","relationship":"","evidence_ids":["evidence_chunk_001_0001"]}], '
+                'evidence [{"evidence_ids":["evidence_chunk_001_0001"]}], '
+                'assumptions [{"statement":"","evidence_ids":["evidence_chunk_001_0001"]}], '
+                'risks [{"title":"","description":"","trade_off":null,"evidence_ids":["evidence_chunk_001_0001"]}], '
+                'metrics [{"name":"","definition":"","value":null,"unit":null,"evidence_ids":["evidence_chunk_001_0001"]}], '
+                'uncertainties [{"issue":"","why_uncertain":"","evidence_ids":["evidence_chunk_001_0001"]}], '
+                'glossary_terms [{"term":"","definition":"","evidence_ids":["evidence_chunk_001_0001"]}]. '
                 "Include document_profile when the chunk supports document purpose, document type, and broad "
                 "structure; otherwise set it to null:\n"
                 "{"
@@ -503,10 +654,35 @@ def build_section_extract_messages(
                 '"risks":[],"metrics":[],"uncertainties":[],"glossary_terms":[]'
                 "}\n\n"
                 f"Use chunk_id {chunk.id!r} and pages {chunk.pages!r}.\n\n"
-                f"Source chunk:\n{chunk.text}"
+                "Evidence registry for this chunk. Select only these IDs; each text value is an exact "
+                "contiguous passage from the cited PDF page:\n"
+                + json.dumps(
+                    [
+                        {
+                            "evidence_id": passage.evidence_id,
+                            "page": passage.page,
+                            "text": passage.text,
+                        }
+                        for passage in evidence_registry
+                    ],
+                    ensure_ascii=False,
+                )
             ),
         },
     ]
+
+
+def validate_request_chunk_context(chunk: TextChunk) -> None:
+    page_map = chunk_page_text_map(chunk)
+    missing_pages = [page for page in chunk.pages if page not in page_map]
+    unexpected_pages = [page for page in page_map if page not in set(chunk.pages)]
+    if missing_pages or unexpected_pages:
+        raise ValueError("chunk page markers do not match chunk page list")
+    if len(chunk.text) != chunk.char_count:
+        raise ValueError("chunk char_count does not match request text length")
+    for page, text in page_map.items():
+        if not text.strip():
+            raise ValueError(f"chunk page {page} has no text after page marker")
 
 
 def sanitize_provider_error(exc: Exception) -> str:
@@ -536,13 +712,160 @@ def parse_provider_json_object(payload: str) -> dict[str, Any]:
     return data
 
 
-def adapt_provider_section_payload(payload: dict[str, Any]) -> dict[str, Any]:
+def adapt_provider_section_payload(
+    payload: dict[str, Any],
+    *,
+    evidence_registry: list[EvidencePassage] | None = None,
+    chunk: TextChunk | None = None,
+) -> dict[str, Any]:
     normalized = _normalize_key_aliases(payload)
     for field_name in SECTION_LIST_FIELDS:
         normalized.setdefault(field_name, [])
     normalized.setdefault("document_profile", None)
+    if evidence_registry is not None:
+        return _resolve_provider_evidence_ids(normalized, evidence_registry=evidence_registry, chunk=chunk)
     _separate_resource_like_actors(normalized)
     return normalized
+
+
+def _resolve_provider_evidence_ids(
+    payload: dict[str, Any],
+    *,
+    evidence_registry: list[EvidencePassage],
+    chunk: TextChunk | None,
+) -> dict[str, Any]:
+    provider = ProviderSectionExtract.model_validate(payload)
+    evidence_lookup = registry_by_id(evidence_registry)
+    chunk_pages = set(chunk.pages if chunk is not None else provider.pages)
+
+    def resolve_many(evidence_ids: list[str]) -> list[EvidencePassage]:
+        passages: list[EvidencePassage] = []
+        for evidence_id in evidence_ids:
+            passage = evidence_lookup.get(evidence_id)
+            if passage is None:
+                raise ProviderEvidenceResolutionError(f"unknown evidence_id: {evidence_id}")
+            if passage.page not in chunk_pages:
+                raise ProviderEvidenceResolutionError(f"evidence_id outside active chunk: {evidence_id}")
+            passages.append(passage)
+        return passages
+
+    def expand_item(item: ProviderEvidenceMixin, semantic: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                **semantic,
+                "page": passage.page,
+                "quote": passage.text,
+            }
+            for passage in resolve_many(item.evidence_ids)
+        ]
+
+    canonical: dict[str, Any] = {
+        "chunk_id": provider.chunk_id,
+        "pages": provider.pages,
+        "document_profile": None,
+    }
+    if provider.document_profile is not None:
+        passage = resolve_many(provider.document_profile.evidence_ids)[0]
+        canonical["document_profile"] = {
+            "document_type": provider.document_profile.document_type,
+            "purpose": provider.document_profile.purpose,
+            "structure_summary": provider.document_profile.structure_summary,
+            "page": passage.page,
+            "quote": passage.text,
+        }
+
+    canonical["actors"] = [
+        resolved
+        for item in provider.actors
+        for resolved in expand_item(
+            item,
+            {"name": item.name, "actor_type": item.actor_type, "role": item.role},
+        )
+    ]
+    canonical["resources"] = [
+        resolved
+        for item in provider.resources
+        for resolved in expand_item(
+            item,
+            {"name": item.name, "entity_type": item.entity_type, "description": item.description},
+        )
+    ]
+    canonical["actor_relationships"] = [
+        resolved
+        for item in provider.actor_relationships
+        for resolved in expand_item(
+            item,
+            {"source": item.source, "target": item.target, "relationship": item.relationship},
+        )
+    ]
+    canonical["claims"] = [
+        resolved
+        for item in provider.claims
+        for resolved in expand_item(
+            item,
+            {"statement": item.statement, "claim_type": item.claim_type},
+        )
+    ]
+    canonical["mechanisms"] = [
+        resolved
+        for item in provider.mechanisms
+        for resolved in expand_item(
+            item,
+            {"label": item.label, "relation": item.relation},
+        )
+    ]
+    canonical["mechanism_relationships"] = [
+        resolved
+        for item in provider.mechanism_relationships
+        for resolved in expand_item(
+            item,
+            {"source": item.source, "target": item.target, "relationship": item.relationship},
+        )
+    ]
+    canonical["evidence"] = [
+        {"page": passage.page, "quote": passage.text}
+        for item in provider.evidence
+        for passage in resolve_many(item.evidence_ids)
+    ]
+    canonical["assumptions"] = [
+        resolved
+        for item in provider.assumptions
+        for resolved in expand_item(item, {"statement": item.statement})
+    ]
+    canonical["risks"] = [
+        resolved
+        for item in provider.risks
+        for resolved in expand_item(
+            item,
+            {"title": item.title, "description": item.description, "trade_off": item.trade_off},
+        )
+    ]
+    canonical["metrics"] = [
+        resolved
+        for item in provider.metrics
+        for resolved in expand_item(
+            item,
+            {"name": item.name, "definition": item.definition, "value": item.value, "unit": item.unit},
+        )
+    ]
+    canonical["uncertainties"] = [
+        resolved
+        for item in provider.uncertainties
+        for resolved in expand_item(
+            item,
+            {"issue": item.issue, "why_uncertain": item.why_uncertain},
+        )
+    ]
+    canonical["glossary_terms"] = [
+        resolved
+        for item in provider.glossary_terms
+        for resolved in expand_item(
+            item,
+            {"term": item.term, "definition": item.definition},
+        )
+    ]
+    _separate_resource_like_actors(canonical)
+    return canonical
 
 
 def structural_diagnostic(
@@ -561,6 +884,7 @@ def structural_diagnostic(
     json_mode_requested: bool,
     schema_issues: tuple[SchemaValidationIssue, ...] = (),
     error: str | None = None,
+    citation_failures: tuple[CitationGroundingDiagnostic, ...] = (),
 ) -> StructuralDiagnostic:
     return StructuralDiagnostic(
         failure_stage=failure_stage,
@@ -572,6 +896,7 @@ def structural_diagnostic(
         finish_reason=finish_reason,
         json_mode_requested=json_mode_requested,
         error=error,
+        citation_failures=citation_failures,
     )
 
 

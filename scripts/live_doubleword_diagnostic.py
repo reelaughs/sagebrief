@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from dotenv import load_dotenv
 
@@ -25,13 +26,12 @@ def main() -> int:
     extracted = extract_path_to_pipeline(SHORT_PDF)
     chunks_by_id = {chunk.id: chunk for chunk in extracted.chunks}
     client = doubleword_client_from_env(settings)
+    counted_client, call_counter = _counted_client(client)
 
-    live_calls = 0
     for chunk_id in ("chunk_002", "chunk_001"):
         chunk = chunks_by_id[chunk_id]
-        live_calls += 1
         result = extract_section(
-            client,
+            counted_client,
             settings.doubleword_model or "",
             chunk,
             extracted.document.pages,
@@ -44,15 +44,28 @@ def main() -> int:
         print(f"{chunk_id}: response schema {'passed' if result.response_schema_validation_passed else 'failed'}")
         print(f"{chunk_id}: citation validation {'passed' if result.citation_validation_passed else 'failed'}")
         print(f"{chunk_id}: automatic retries {result.automatic_retry_count}")
+        if result.passed:
+            print(f"{chunk_id}: citations resolved from supplied evidence IDs yes")
         _print_diagnostic(chunk_id, result)
         if not result.passed:
-            print(f"live calls: {live_calls}")
+            print(f"live calls: {call_counter['count']}")
             print("short document passed chunks: no")
             return 1
 
-    print(f"live calls: {live_calls}")
+    print(f"live calls: {call_counter['count']}")
     print("short document passed chunks: yes")
     return 0
+
+
+def _counted_client(client):
+    counter = {"count": 0}
+    original_create = client.chat.completions.create
+
+    def counted_create(**kwargs):
+        counter["count"] += 1
+        return original_create(**kwargs)
+
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=counted_create))), counter
 
 
 def _print_diagnostic(chunk_id: str, result) -> None:
@@ -75,6 +88,16 @@ def _print_diagnostic(chunk_id: str, result) -> None:
         print(
             f"{chunk_id}: schema issue {issue.path}; {issue.issue}; "
             f"expected {issue.expected_type}; received {issue.received_type}"
+        )
+    failures = result.citation_failures or diagnostic.citation_failures
+    for failure in failures[:20]:
+        print(
+            f"{chunk_id}: citation {failure.citation_id}; page {failure.cited_page}; "
+            f"quote_length {failure.quotation_length}; reason {failure.reason_code}; "
+            f"exact {failure.exact_match_passed}; "
+            f"unicode_whitespace {failure.unicode_whitespace_match_passed}; "
+            f"line_wrap_hyphenation {failure.line_wrap_hyphenation_match_passed}; "
+            f"typographic_punctuation {failure.typographic_punctuation_match_passed}"
         )
 
 

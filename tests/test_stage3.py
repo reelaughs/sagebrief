@@ -9,6 +9,8 @@ import httpx
 import pytest
 
 from sagebrief.config import Settings
+from sagebrief.chunking import build_page_chunks
+from sagebrief.evidence_registry import EvidencePassage, build_evidence_registry
 from sagebrief.integrations import doubleword
 from sagebrief.integrations.doubleword import (
     ExtractionJobResult,
@@ -20,6 +22,7 @@ from sagebrief.integrations.doubleword import (
     map_sections_through_doubleword,
     parse_provider_json_object,
     response_schema_status,
+    validate_request_chunk_context,
 )
 from sagebrief.merge import merge_section_extracts
 from sagebrief.models import PageText, SectionExtract, TextChunk
@@ -32,10 +35,22 @@ from sagebrief.pipeline import (
     run_doubleword_analysis,
     store_analysis_state,
 )
+from sagebrief.section_validation import (
+    REASON_CITED_PAGE_OUTSIDE_CHUNK,
+    REASON_ELLIPSIS,
+    REASON_LINE_WRAP_HYPHENATION,
+    REASON_NORMALIZED_MATCH,
+    REASON_NOT_PRESENT,
+    REASON_SUBSTANTIVE_MISMATCH,
+    REASON_UNICODE_PUNCTUATION,
+    classify_quote_grounding,
+    validate_section_extract,
+)
+from sagebrief.synthesis import build_allowed_citation_registry
 
 
 def test_valid_section_extract_response_and_json_mode_request():
-    client = FakeOpenAIClient([json.dumps(_valid_payload())])
+    client = FakeOpenAIClient([json.dumps(_provider_payload_from_canonical(_valid_payload()))])
 
     result = extract_section(client, "doubleword-model", _chunk(), _pages(), json_mode=True)
 
@@ -48,7 +63,7 @@ def test_valid_section_extract_response_and_json_mode_request():
 
 
 def test_successful_result_has_structural_diagnostic_statuses():
-    client = FakeOpenAIClient([json.dumps(_valid_payload())])
+    client = FakeOpenAIClient([json.dumps(_provider_payload_from_canonical(_valid_payload()))])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
 
@@ -60,7 +75,7 @@ def test_successful_result_has_structural_diagnostic_statuses():
 
 
 def test_fenced_json_is_parsed_before_validation():
-    payload = "```json\n" + json.dumps(_valid_payload()) + "\n```"
+    payload = "```json\n" + json.dumps(_provider_payload_from_canonical(_valid_payload())) + "\n```"
     client = FakeOpenAIClient([payload])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
@@ -103,7 +118,7 @@ def test_missing_optional_arrays_are_filled_by_adapter():
 
 
 def test_documented_aliases_are_normalized_before_canonical_validation():
-    payload = _valid_payload()
+    payload = _provider_payload_from_canonical(_valid_payload())
     payload["chunkId"] = payload.pop("chunk_id")
     payload["documentProfile"] = payload.pop("document_profile")
     payload["actorRelationships"] = payload.pop("actor_relationships")
@@ -111,6 +126,7 @@ def test_documented_aliases_are_normalized_before_canonical_validation():
     payload["glossaryTerms"] = payload.pop("glossary_terms")
     payload["actors"][0]["actorType"] = payload["actors"][0].pop("actor_type")
     payload["claims"][0]["claimType"] = payload["claims"][0].pop("claim_type")
+    payload["claims"][0]["evidenceIds"] = payload["claims"][0].pop("evidence_ids")
     payload["risks"][0]["tradeOff"] = payload["risks"][0].pop("trade_off")
 
     client = FakeOpenAIClient([json.dumps(payload)])
@@ -122,14 +138,13 @@ def test_documented_aliases_are_normalized_before_canonical_validation():
 
 
 def test_adapter_moves_resource_like_actor_to_resources_without_changing_quote():
-    payload = _valid_payload()
+    payload = _provider_payload_from_canonical(_valid_payload())
     payload["actors"].append(
         {
             "name": "Stablecoins",
             "actor_type": "resource",
             "role": "Reserve-backed token resource.",
-            "page": 1,
-            "quote": "This paper studies a reserve-backed stablecoin system.",
+            "evidence_ids": [_evidence_id_for_quote("This paper studies a reserve-backed stablecoin system.")],
         }
     )
 
@@ -140,7 +155,7 @@ def test_adapter_moves_resource_like_actor_to_resources_without_changing_quote()
     assert result.extract is not None
     assert [actor.name for actor in result.extract.actors] == ["Issuer"]
     assert [resource.name for resource in result.extract.resources] == ["Stablecoins"]
-    assert result.extract.resources[0].quote == "This paper studies a reserve-backed stablecoin system."
+    assert "stablecoin system" in result.extract.resources[0].quote
 
 
 def test_build_section_extract_messages_include_required_context():
@@ -149,12 +164,157 @@ def test_build_section_extract_messages_include_required_context():
 
     assert "Chunk ID: chunk_001" in text
     assert "Chunk pages: [1, 2]" in text
-    assert "[[page 1]]" in text
+    assert "Evidence registry for this chunk" in text
+    assert "evidence_chunk_001_0001" in text
     assert "Do not use outside knowledge" in text
     assert "Do not generate discussion questions" in text
+    assert "Never generate quotation text" in text
     assert '"resources":[]' in text
     assert '"actor_relationships":[]' in text
     assert '"mechanism_relationships":[]' in text
+
+
+def test_evidence_registry_has_stable_ids_and_document_order():
+    first = build_evidence_registry(_chunk())
+    second = build_evidence_registry(_chunk())
+
+    assert [item.evidence_id for item in first] == [item.evidence_id for item in second]
+    assert first[0].evidence_id == "evidence_chunk_001_0001"
+    assert [(item.page, item.start_offset) for item in first] == sorted(
+        (item.page, item.start_offset) for item in first
+    )
+
+
+def test_evidence_registry_sentence_segmentation():
+    page = PageText(
+        page=1,
+        text="First supported sentence. Second supported sentence.",
+        char_count=len("First supported sentence. Second supported sentence."),
+    )
+    chunk = build_page_chunks([page], target_chars=500, max_chars=500)[0]
+
+    registry = build_evidence_registry(chunk)
+
+    assert [item.text for item in registry] == [
+        "First supported sentence.",
+        "Second supported sentence.",
+    ]
+
+
+def test_evidence_id_resolution_uses_exact_page_and_quotation():
+    registry = build_evidence_registry(_chunk())
+    target = registry[1]
+    payload = {
+        "chunk_id": "chunk_001",
+        "pages": [1, 2],
+        "document_profile": None,
+        "claims": [
+            {
+                "statement": "The issuer creates tokens when users deposit cash.",
+                "claim_type": "mechanistic",
+                "evidence_ids": [target.evidence_id],
+            }
+        ],
+    }
+
+    adapted = adapt_provider_section_payload(payload, evidence_registry=registry, chunk=_chunk())
+
+    assert adapted["claims"][0]["page"] == target.page
+    assert adapted["claims"][0]["quote"] == target.text
+
+
+def test_evidence_id_from_another_chunk_is_rejected():
+    registry = [
+        *build_evidence_registry(_chunk()),
+        EvidencePassage(
+            evidence_id="evidence_chunk_999_0001",
+            page=3,
+            text="Another chunk passage.",
+            start_offset=0,
+            end_offset=len("Another chunk passage."),
+        ),
+    ]
+    payload = {
+        "chunk_id": "chunk_001",
+        "pages": [1, 2],
+        "document_profile": None,
+        "claims": [
+            {
+                "statement": "Another chunk passage is not active here.",
+                "claim_type": "descriptive",
+                "evidence_ids": ["evidence_chunk_999_0001"],
+            }
+        ],
+    }
+
+    with pytest.raises(Exception, match="outside active chunk"):
+        adapt_provider_section_payload(payload, evidence_registry=registry, chunk=_chunk())
+
+
+def test_unsupported_semantic_item_with_empty_evidence_is_rejected():
+    payload = {
+        "chunk_id": "chunk_001",
+        "pages": [1, 2],
+        "document_profile": None,
+        "claims": [
+            {
+                "statement": "Unsupported claim must not pass the provider contract.",
+                "claim_type": "descriptive",
+                "evidence_ids": [],
+            }
+        ],
+    }
+
+    with pytest.raises(Exception):
+        adapt_provider_section_payload(payload, evidence_registry=build_evidence_registry(_chunk()), chunk=_chunk())
+
+
+def test_multiple_valid_evidence_references_expand_to_canonical_items():
+    registry = build_evidence_registry(_chunk())
+    payload = {
+        "chunk_id": "chunk_001",
+        "pages": [1, 2],
+        "document_profile": None,
+        "claims": [
+            {
+                "statement": "Issuer and custodian roles are both described.",
+                "claim_type": "descriptive",
+                "evidence_ids": [registry[1].evidence_id, registry[2].evidence_id],
+            }
+        ],
+    }
+
+    adapted = adapt_provider_section_payload(payload, evidence_registry=registry, chunk=_chunk())
+
+    assert len(adapted["claims"]) == 2
+    assert {item["quote"] for item in adapted["claims"]} == {registry[1].text, registry[2].text}
+
+
+def test_provider_output_converts_to_strict_canonical_section_extract():
+    adapted = adapt_provider_section_payload(
+        _provider_payload_from_canonical(_valid_payload()),
+        evidence_registry=build_evidence_registry(_chunk()),
+        chunk=_chunk(),
+    )
+
+    extract = SectionExtract.model_validate(adapted)
+
+    assert validate_section_extract(extract, chunk=_chunk(), pages=_pages()) is extract
+
+
+def test_merge_deduplicates_multiple_resolved_citations_and_kimi_registry_builds():
+    registry = build_evidence_registry(_chunk())
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["claims"][0]["evidence_ids"] = [registry[1].evidence_id, registry[2].evidence_id]
+    adapted = adapt_provider_section_payload(payload, evidence_registry=registry, chunk=_chunk())
+    extract = SectionExtract.model_validate(adapted)
+
+    merged = merge_section_extracts([extract], prompt_version="v1", model="m", document_hash="h")
+    kimi_registry = build_allowed_citation_registry(merged.citations)
+
+    assert len(merged.claims[0].citation_ids) == 2
+    assert len(merged.citations) == len({citation.quote for citation in merged.citations})
+    assert [item.id for item in kimi_registry][:2] == ["ev_001", "ev_002"]
 
 
 def test_four_request_concurrency_limit(monkeypatch):
@@ -188,7 +348,7 @@ def test_four_request_concurrency_limit(monkeypatch):
 
 
 def test_malformed_json_retries_once():
-    client = FakeOpenAIClient(["not json", json.dumps(_valid_payload())])
+    client = FakeOpenAIClient(["not json", json.dumps(_provider_payload_from_canonical(_valid_payload()))])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
 
@@ -200,7 +360,7 @@ def test_malformed_json_retries_once():
 def test_transport_connection_failure_retries_before_validation(monkeypatch):
     monkeypatch.setattr(doubleword.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(doubleword.random, "uniform", lambda _low, _high: 0)
-    client = FakeOpenAIClient([httpx.ConnectError("connect failed"), json.dumps(_valid_payload())])
+    client = FakeOpenAIClient([httpx.ConnectError("connect failed"), json.dumps(_provider_payload_from_canonical(_valid_payload()))])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True, max_attempts=1)
 
@@ -209,7 +369,7 @@ def test_transport_connection_failure_retries_before_validation(monkeypatch):
 
 
 def test_pydantic_validation_failure_retries_once():
-    client = FakeOpenAIClient([json.dumps({"chunk_id": "chunk_001"}), json.dumps(_valid_payload())])
+    client = FakeOpenAIClient([json.dumps({"chunk_id": "chunk_001"}), json.dumps(_provider_payload_from_canonical(_valid_payload()))])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
 
@@ -219,7 +379,7 @@ def test_pydantic_validation_failure_retries_once():
 
 
 def test_extra_fields_remain_schema_failures():
-    payload = _valid_payload()
+    payload = _provider_payload_from_canonical(_valid_payload())
     payload["unexpected"] = {"nested": "redacted"}
     client = FakeOpenAIClient([json.dumps(payload), json.dumps(payload)])
 
@@ -233,7 +393,7 @@ def test_extra_fields_remain_schema_failures():
 
 
 def test_failed_result_has_structural_diagnostic_statuses():
-    payload = _valid_payload()
+    payload = _provider_payload_from_canonical(_valid_payload())
     payload["unexpected"] = {"nested": "redacted"}
     client = FakeOpenAIClient([json.dumps(payload), json.dumps(payload)])
 
@@ -247,8 +407,8 @@ def test_failed_result_has_structural_diagnostic_statuses():
 
 
 def test_wrong_nested_types_report_sanitized_paths_and_types():
-    payload = _valid_payload()
-    payload["actors"][0]["page"] = "one"
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["actors"][0]["evidence_ids"] = "not an array"
     payload["claims"] = {"statement": "not an array"}
     client = FakeOpenAIClient([json.dumps(payload), json.dumps(payload)])
 
@@ -257,14 +417,14 @@ def test_wrong_nested_types_report_sanitized_paths_and_types():
     assert not result.passed
     assert result.failure_category == "response_schema"
     issue_map = {issue.path: issue for issue in result.schema_validation_issues}
-    assert issue_map["actors.0.page"].expected_type == "integer"
-    assert issue_map["actors.0.page"].received_type == "string"
+    assert issue_map["actors.0.evidence_ids"].expected_type == "array"
+    assert issue_map["actors.0.evidence_ids"].received_type == "string"
     assert issue_map["claims"].expected_type == "array"
     assert issue_map["claims"].received_type == "object"
 
 
 def test_truncated_completion_is_detected_before_json_parse():
-    client = FakeOpenAIClient([json.dumps(_valid_payload())[:80]], finish_reasons=["length"])
+    client = FakeOpenAIClient([json.dumps(_provider_payload_from_canonical(_valid_payload()))[:80]], finish_reasons=["length"])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
 
@@ -278,55 +438,182 @@ def test_truncated_completion_is_detected_before_json_parse():
     assert citation_validation_status(result) == "not run"
 
 
-def test_invalid_page_citation_is_rejected_after_retry():
-    payload = _valid_payload()
-    payload["actors"][0]["page"] = 3
+def test_unknown_evidence_id_is_rejected_after_retry():
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["actors"][0]["evidence_ids"] = ["evidence_chunk_001_9999"]
     client = FakeOpenAIClient([json.dumps(payload), json.dumps(payload)])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
 
     assert not result.passed
-    assert result.failure_category == "citation_validation"
-    assert result.response_schema_validation_passed is True
+    assert result.failure_category == "response_schema"
+    assert "unknown evidence_id" in (result.error or "")
+    assert result.response_schema_validation_passed is False
     assert result.citation_validation_passed is False
 
 
-def test_quotation_not_found_on_cited_page_is_rejected():
-    payload = _valid_payload()
-    payload["claims"][0]["quote"] = "This sentence is not in the source PDF page."
+def test_provider_controlled_quote_and_page_fields_are_rejected():
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["claims"][0]["page"] = 1
+    payload["claims"][0]["quote"] = "Provider should not control this field."
     client = FakeOpenAIClient([json.dumps(payload), json.dumps(payload)])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
 
     assert not result.passed
-    assert result.failure_category == "citation_validation"
-    assert "quotation was not found" in (result.error or "")
+    assert result.failure_category == "response_schema"
+    issue_paths = {issue.path for issue in result.schema_validation_issues}
+    assert "claims.0.page" in issue_paths
+    assert "claims.0.quote" in issue_paths
 
 
 def test_whitespace_normalized_quotation_matching_passes():
     payload = _valid_payload()
     payload["claims"][0]["quote"] = "The issuer creates tokens when users deposit cash."
-    pages = [
-        PageText(
-            page=1,
-            text=(
-                "This paper studies a reserve-backed stablecoin system. "
-                "The issuer creates tokens when users\ndeposit cash. "
-                "A stablecoin issuer is the entity that creates tokens."
-            ),
-            char_count=len(
-                "This paper studies a reserve-backed stablecoin system. "
-                "The issuer creates tokens when users\ndeposit cash. "
-                "A stablecoin issuer is the entity that creates tokens."
-            ),
-        ),
-        _pages()[1],
-    ]
-    client = FakeOpenAIClient([json.dumps(payload)])
+    page_one = _pages()[0].text.replace(
+        "The issuer creates tokens when users deposit cash.",
+        "The issuer creates tokens when users\ndeposit cash.",
+    )
+    pages = [PageText(page=1, text=page_one, char_count=len(page_one)), _pages()[1]]
+    chunk = build_page_chunks(pages)[0]
+    extract = SectionExtract.model_validate(payload)
 
-    result = extract_section(client, "model", _chunk(), pages, json_mode=True)
+    assert validate_section_extract(extract, chunk=chunk, pages=pages) is extract
 
-    assert result.passed
+
+def test_quote_grounding_exact_match():
+    diagnostic = classify_quote_grounding(
+        citation_id="claims[1]",
+        cited_page=1,
+        quote="Issuer creates tokens.",
+        cited_page_text="Issuer creates tokens.",
+        supplied_pages={1: "Issuer creates tokens."},
+    )
+
+    assert diagnostic.reason_code == ""
+    assert diagnostic.exact_match_passed
+
+
+def test_quote_grounding_whitespace_and_line_break_normalization():
+    diagnostic = classify_quote_grounding(
+        citation_id="claims[1]",
+        cited_page=1,
+        quote="Issuer creates tokens.",
+        cited_page_text="Issuer\ncreates   tokens.",
+        supplied_pages={1: "Issuer\ncreates   tokens."},
+    )
+
+    assert diagnostic.reason_code == REASON_NORMALIZED_MATCH
+    assert diagnostic.unicode_whitespace_match_passed
+
+
+def test_quote_grounding_non_breaking_spaces():
+    diagnostic = classify_quote_grounding(
+        citation_id="claims[1]",
+        cited_page=1,
+        quote="Issuer creates tokens.",
+        cited_page_text="Issuer\u00a0creates tokens.",
+        supplied_pages={1: "Issuer\u00a0creates tokens."},
+    )
+
+    assert diagnostic.reason_code == REASON_NORMALIZED_MATCH
+    assert diagnostic.unicode_whitespace_match_passed
+
+
+def test_quote_grounding_soft_hyphens():
+    diagnostic = classify_quote_grounding(
+        citation_id="claims[1]",
+        cited_page=1,
+        quote="Stablecoin issuer",
+        cited_page_text="Stable\u00adcoin issuer",
+        supplied_pages={1: "Stable\u00adcoin issuer"},
+    )
+
+    assert diagnostic.reason_code == REASON_NORMALIZED_MATCH
+    assert diagnostic.unicode_whitespace_match_passed
+
+
+def test_quote_grounding_safe_line_wrap_dehyphenation():
+    diagnostic = classify_quote_grounding(
+        citation_id="claims[1]",
+        cited_page=1,
+        quote="stablecoin issuer",
+        cited_page_text="stable-\ncoin issuer",
+        supplied_pages={1: "stable-\ncoin issuer"},
+    )
+
+    assert diagnostic.reason_code == REASON_LINE_WRAP_HYPHENATION
+    assert diagnostic.line_wrap_hyphenation_match_passed
+
+
+def test_quote_grounding_typographic_punctuation():
+    diagnostic = classify_quote_grounding(
+        citation_id="claims[1]",
+        cited_page=1,
+        quote='"reserve-backed"',
+        cited_page_text="\u201creserve\u2011backed\u201d",
+        supplied_pages={1: "\u201creserve\u2011backed\u201d"},
+    )
+
+    assert diagnostic.reason_code == REASON_UNICODE_PUNCTUATION
+    assert diagnostic.typographic_punctuation_match_passed
+
+
+def test_quote_grounding_rejects_ellipsis_even_if_words_overlap():
+    diagnostic = classify_quote_grounding(
+        citation_id="claims[1]",
+        cited_page=1,
+        quote="Issuer ... tokens.",
+        cited_page_text="Issuer creates tokens.",
+        supplied_pages={1: "Issuer creates tokens."},
+    )
+
+    assert diagnostic.reason_code == REASON_ELLIPSIS
+
+
+def test_quote_grounding_rejects_paraphrase():
+    diagnostic = classify_quote_grounding(
+        citation_id="claims[1]",
+        cited_page=1,
+        quote="The issuer makes coins after money arrives.",
+        cited_page_text="The issuer creates tokens when users deposit cash.",
+        supplied_pages={1: "The issuer creates tokens when users deposit cash."},
+    )
+
+    assert diagnostic.reason_code in {REASON_SUBSTANTIVE_MISMATCH, REASON_NOT_PRESENT}
+    assert not diagnostic.typographic_punctuation_match_passed
+
+
+def test_wrong_page_citation_is_rejected_with_sanitized_reason():
+    payload = _valid_payload()
+    payload["claims"][0]["page"] = 2
+    extract = SectionExtract.model_validate(payload)
+
+    with pytest.raises(Exception) as exc_info:
+        validate_section_extract(extract, chunk=_chunk(), pages=_pages())
+
+    assert REASON_SUBSTANTIVE_MISMATCH in str(exc_info.value) or REASON_NOT_PRESENT in str(exc_info.value)
+
+
+def test_cited_page_outside_chunk_reason_code():
+    payload = _valid_payload()
+    payload["claims"][0]["page"] = 3
+    extract = SectionExtract.model_validate(payload)
+
+    with pytest.raises(Exception) as exc_info:
+        validate_section_extract(extract, chunk=_chunk(), pages=_pages())
+
+    assert REASON_CITED_PAGE_OUTSIDE_CHUNK in str(exc_info.value)
+
+
+def test_request_builder_and_validator_use_same_canonical_chunk_page_map():
+    chunk = _chunk()
+    validate_request_chunk_context(chunk)
+    build_section_extract_messages(chunk, strict_json_only=False)
+
+    extract = SectionExtract.model_validate(_valid_payload())
+
+    assert validate_section_extract(extract, chunk=chunk, pages=_pages()) is extract
 
 
 def test_partial_chunk_failure_is_preserved_in_merge():
@@ -489,9 +776,9 @@ def test_cache_invalidation_when_document_model_or_prompt_changes():
 
 
 def test_schema_failure_is_not_mislabeled_as_citation_failure():
-    payload = _valid_payload()
+    payload = _provider_payload_from_canonical(_valid_payload())
     payload["actors"][0].pop("role")
-    payload["actors"][0]["page"] = "one"
+    payload["actors"][0]["evidence_ids"] = "one"
     payload["actors"][0]["unexpected"] = "redacted by sanitizer"
     client = FakeOpenAIClient([json.dumps(payload), json.dumps(payload)])
 
@@ -506,7 +793,7 @@ def test_schema_failure_is_not_mislabeled_as_citation_failure():
     assert "actors.0.role" in issue_paths
     assert "actors.0.unexpected" in issue_paths
     assert all("redacted" not in issue.path for issue in result.schema_validation_issues)
-    assert any(issue.expected_type == "integer" and issue.received_type == "string" for issue in result.schema_validation_issues)
+    assert any(issue.expected_type == "array" and issue.received_type == "string" for issue in result.schema_validation_issues)
 
 
 def test_legacy_missing_optional_diagnostic_renders_without_attribute_error(monkeypatch):
@@ -607,7 +894,7 @@ def test_internal_error_result_statuses_are_not_run():
 
 
 def test_json_mode_is_sent_on_automatic_schema_retry():
-    client = FakeOpenAIClient([json.dumps({"chunk_id": "chunk_001"}), json.dumps(_valid_payload())])
+    client = FakeOpenAIClient([json.dumps({"chunk_id": "chunk_001"}), json.dumps(_provider_payload_from_canonical(_valid_payload()))])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True)
 
@@ -914,6 +1201,48 @@ def _chunk(chunk_id: str = "chunk_001") -> TextChunk:
 def _document():
     pages = _pages()
     return SimpleNamespace(filename="test.pdf", page_count=2, total_chars=sum(page.char_count for page in pages), pages=pages)
+
+
+def _provider_payload_from_canonical(payload: dict, *, chunk: TextChunk | None = None) -> dict:
+    chunk = chunk or _chunk(payload.get("chunk_id", "chunk_001"))
+    converted = json.loads(json.dumps(payload))
+
+    def convert_source_item(item: dict) -> dict:
+        page = item.pop("page")
+        quote = item.pop("quote")
+        item["evidence_ids"] = [_evidence_id_for_quote(quote, page=page, chunk=chunk)]
+        return item
+
+    if converted.get("document_profile") is not None:
+        converted["document_profile"] = convert_source_item(converted["document_profile"])
+
+    for field_name in (
+        "actors",
+        "resources",
+        "actor_relationships",
+        "claims",
+        "mechanisms",
+        "mechanism_relationships",
+        "assumptions",
+        "risks",
+        "metrics",
+        "uncertainties",
+        "glossary_terms",
+    ):
+        converted[field_name] = [convert_source_item(item) for item in converted.get(field_name, [])]
+    converted["evidence"] = [
+        {"evidence_ids": [_evidence_id_for_quote(item["quote"], page=item["page"], chunk=chunk)]}
+        for item in converted.get("evidence", [])
+    ]
+    return converted
+
+
+def _evidence_id_for_quote(quote: str, *, page: int = 1, chunk: TextChunk | None = None) -> str:
+    chunk = chunk or _chunk()
+    for passage in build_evidence_registry(chunk):
+        if passage.page == page and quote in passage.text:
+            return passage.evidence_id
+    raise AssertionError("test fixture quote was not found in evidence registry")
 
 
 def _valid_payload(*, chunk_id: str = "chunk_001", pages: list[int] | None = None) -> dict:

@@ -159,6 +159,36 @@ def _format_chunk_text(segments: list[tuple[int, str]]) -> str:
     return "\n".join(parts).strip()
 
 
+def chunk_page_text_map(chunk: TextChunk) -> dict[int, str]:
+    pages: dict[int, list[str]] = {}
+    current_page: int | None = None
+    current_lines: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_lines
+        if current_page is None:
+            return
+        text = "\n".join(current_lines).strip()
+        if text:
+            pages.setdefault(current_page, []).append(text)
+        current_lines = []
+
+    for line in chunk.text.splitlines():
+        match = re.fullmatch(r"\[\[page ([0-9]+)]]", line.strip())
+        if match:
+            flush()
+            current_page = int(match.group(1))
+            continue
+        if current_page is not None:
+            current_lines.append(line)
+    flush()
+
+    return {
+        page: "\n".join(segments).strip()
+        for page, segments in pages.items()
+    }
+
+
 def _available_segment_chars(page_number: int, max_chars: int) -> int:
     return max_chars - len(f"[[page {page_number}]]\n")
 
