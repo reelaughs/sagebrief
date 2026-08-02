@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
 
-from .chunking import build_page_chunks
+from .chunking import build_semantic_page_chunks
 from .config import Settings
 from .integrations.doubleword import (
     SECTION_EXTRACT_PROMPT_VERSION,
@@ -46,24 +46,36 @@ class AnalysisPipelineResult:
         return [result.chunk_id for result in self.map_results if not result.passed]
 
     @property
+    def suspicious_empty_chunk_ids(self) -> list[str]:
+        return [
+            result.chunk_id
+            for result in self.map_results
+            if result.failure_category == "suspicious_empty_extraction"
+        ]
+
+    @property
     def ready_for_synthesis(self) -> bool:
         return self.processed_chunk_count == self.required_chunk_count and not self.failed_chunk_ids
 
     @property
     def analysis_status(self) -> str:
-        return "ready_for_synthesis" if self.ready_for_synthesis else "partial_failure"
+        if self.ready_for_synthesis:
+            return "ready_for_synthesis"
+        if self.suspicious_empty_chunk_ids:
+            return "suspicious_empty_extraction"
+        return "partial_failure"
 
 
 def extract_and_chunk_pdf(path: str | Path) -> tuple[ExtractedDocument, list[TextChunk]]:
     extracted = extract_pdf_pages(path)
-    return extracted, build_page_chunks(extracted.pages)
+    return extracted, build_semantic_page_chunks(extracted.pages)
 
 
 def extract_upload_to_pipeline(data: bytes, *, filename: str) -> ExtractionPipelineResult:
     extracted = extract_pdf_pages(data, filename=filename)
     return ExtractionPipelineResult(
         document=extracted,
-        chunks=build_page_chunks(extracted.pages),
+        chunks=build_semantic_page_chunks(extracted.pages),
         document_hash=document_bytes_hash(data),
     )
 
@@ -191,7 +203,20 @@ def analysis_cache_key(document_hash: str, model: str, prompt_version: str) -> s
     return hashlib.sha256(raw).hexdigest()
 
 
-def analysis_display_state(*, passed_count: int, required_count: int, partial_failure: bool) -> dict[str, str]:
+def analysis_display_state(
+    *,
+    passed_count: int,
+    required_count: int,
+    partial_failure: bool,
+    analysis_status: str | None = None,
+) -> dict[str, str]:
+    if analysis_status == "suspicious_empty_extraction":
+        return {
+            "tone": "warning",
+            "message": "Suspicious empty extraction",
+            "status": f"{passed_count} of {required_count} sections passed",
+            "readiness": "Not ready for synthesis",
+        }
     if partial_failure:
         return {
             "tone": "warning",

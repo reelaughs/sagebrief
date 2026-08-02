@@ -17,8 +17,10 @@ from sagebrief.integrations.doubleword import (
     StructuralDiagnostic,
     adapt_provider_section_payload,
     build_section_extract_messages,
+    chunk_has_substantive_text,
     citation_validation_status,
     extract_section,
+    is_suspicious_empty_extraction,
     map_sections_through_doubleword,
     parse_provider_json_object,
     response_schema_status,
@@ -207,6 +209,8 @@ def test_evidence_id_resolution_uses_exact_page_and_quotation():
     payload = {
         "chunk_id": "chunk_001",
         "pages": [1, 2],
+        "extraction_disposition": "supported_content",
+        "no_relevant_reason": None,
         "document_profile": None,
         "claims": [
             {
@@ -237,6 +241,8 @@ def test_evidence_id_from_another_chunk_is_rejected():
     payload = {
         "chunk_id": "chunk_001",
         "pages": [1, 2],
+        "extraction_disposition": "supported_content",
+        "no_relevant_reason": None,
         "document_profile": None,
         "claims": [
             {
@@ -255,6 +261,8 @@ def test_unsupported_semantic_item_with_empty_evidence_is_rejected():
     payload = {
         "chunk_id": "chunk_001",
         "pages": [1, 2],
+        "extraction_disposition": "supported_content",
+        "no_relevant_reason": None,
         "document_profile": None,
         "claims": [
             {
@@ -274,6 +282,8 @@ def test_multiple_valid_evidence_references_expand_to_canonical_items():
     payload = {
         "chunk_id": "chunk_001",
         "pages": [1, 2],
+        "extraction_disposition": "supported_content",
+        "no_relevant_reason": None,
         "document_profile": None,
         "claims": [
             {
@@ -614,6 +624,144 @@ def test_request_builder_and_validator_use_same_canonical_chunk_page_map():
     extract = SectionExtract.model_validate(_valid_payload())
 
     assert validate_section_extract(extract, chunk=chunk, pages=_pages()) is extract
+
+
+def test_title_only_chunk_may_validly_abstain():
+    chunk = _title_only_chunk()
+    client = FakeOpenAIClient([json.dumps(_empty_provider_payload(chunk, disposition="no_relevant_content"))])
+
+    result = extract_section(client, "model", chunk, _title_only_pages(), json_mode=True, max_attempts=1)
+
+    assert result.passed
+    assert result.extract is not None
+    assert result.failure_category is None
+    assert result.structural_diagnostic is not None
+    assert result.structural_diagnostic.provider_item_counts
+
+
+def test_content_bearing_chunk_cannot_silently_pass_with_all_empty_output():
+    chunk = _chunk()
+    client = FakeOpenAIClient([json.dumps(_empty_provider_payload(chunk, disposition="no_relevant_content"))], usage=_fake_usage())
+
+    result = extract_section(client, "model", chunk, _pages(), json_mode=True, max_attempts=1)
+
+    assert not result.passed
+    assert result.failure_category == "suspicious_empty_extraction"
+    assert result.response_schema_validation_passed is True
+    assert result.citation_validation_passed is True
+    assert result.structural_diagnostic is not None
+    assert result.structural_diagnostic.failure_stage == "semantic"
+    assert result.structural_diagnostic.finish_reason == "stop"
+    assert result.structural_diagnostic.token_usage is not None
+    assert result.structural_diagnostic.token_usage.total_tokens == 789
+    assert all(item.count == 0 for item in result.structural_diagnostic.provider_item_counts)
+
+
+def test_all_empty_arrays_with_supported_content_are_invalid():
+    chunk = _chunk()
+    client = FakeOpenAIClient([json.dumps(_empty_provider_payload(chunk, disposition="supported_content"))])
+
+    result = extract_section(client, "model", chunk, _pages(), json_mode=True, max_attempts=1)
+
+    assert not result.passed
+    assert result.failure_category == "response_schema"
+    assert result.response_schema_validation_passed is False
+    assert result.citation_validation_passed is False
+    assert result.schema_validation_issues
+
+
+def test_mixed_title_plus_substantive_pages_is_content_bearing():
+    chunk = _mixed_title_substantive_chunk()
+    registry = build_evidence_registry(chunk)
+    extract = SectionExtract.model_validate(_empty_canonical_payload(chunk))
+
+    assert chunk_has_substantive_text(chunk, registry)
+    assert is_suspicious_empty_extraction(chunk, registry, extract)
+
+
+def test_title_page_metadata_does_not_suppress_later_pages():
+    from sagebrief.chunking import build_semantic_page_chunks
+
+    pages = [
+        PageText(page=1, text="Stablecoin briefing\nTitle page", char_count=len("Stablecoin briefing\nTitle page")),
+        PageText(page=2, text=_pages()[0].text, char_count=len(_pages()[0].text)),
+        PageText(page=3, text=_pages()[1].text, char_count=len(_pages()[1].text)),
+    ]
+
+    chunks = build_semantic_page_chunks(pages)
+
+    assert [page.page for page in pages] == [1, 2, 3]
+    assert chunks[0].pages == [2, 3]
+    assert "[[page 1]]" not in chunks[0].text
+    assert "[[page 2]]" in chunks[0].text
+
+
+def test_successful_page_four_chunk_identity_remains_second_semantic_unit():
+    from sagebrief.chunking import build_semantic_page_chunks
+
+    title = "Stablecoin briefing\nTitle page"
+    page_two = _pages()[0].text * 10
+    page_three = _pages()[1].text * 10
+    page_four = "Definitions and closing discussion. " * 260
+    pages = [
+        PageText(page=1, text=title, char_count=len(title)),
+        PageText(page=2, text=page_two, char_count=len(page_two)),
+        PageText(page=3, text=page_three, char_count=len(page_three)),
+        PageText(page=4, text=page_four, char_count=len(page_four)),
+    ]
+
+    chunks = build_semantic_page_chunks(pages)
+
+    assert chunks[0].id == "chunk_001"
+    assert chunks[0].pages == [2, 3]
+    assert chunks[1].id == "chunk_002"
+    assert chunks[1].pages == [4]
+
+
+def test_page_coverage_includes_metadata_only_pages(fixtures_dir):
+    from sagebrief.pipeline import extract_upload_to_pipeline
+
+    result = extract_upload_to_pipeline((fixtures_dir / "minimal.pdf").read_bytes(), filename="minimal.pdf")
+
+    assert [page.page for page in result.document.pages] == list(range(1, result.document.page_count + 1))
+    assert result.chunks
+
+
+def test_suspicious_empty_output_blocks_generate_briefing():
+    chunks = [_chunk("chunk_001"), _chunk("chunk_002")]
+
+    def mapper(chunks, pages, settings, **kwargs):
+        return [
+            ExtractionJobResult(
+                chunk_id="chunk_001",
+                extract=SectionExtract.model_validate(_empty_canonical_payload(chunks[0])),
+                error="suspicious empty extraction",
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+                failure_category="suspicious_empty_extraction",
+            ),
+            ExtractionJobResult(
+                chunk_id="chunk_002",
+                extract=SectionExtract.model_validate(_valid_payload(chunk_id="chunk_002")),
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            ),
+        ]
+
+    result = run_doubleword_analysis(
+        document=_document(),
+        chunks=chunks,
+        document_hash="hash-a",
+        settings=_settings(),
+        mapper=mapper,
+    )
+    session_state = {}
+    store_analysis_state(session_state, result)
+
+    assert result.analysis_status == "suspicious_empty_extraction"
+    assert session_state["analysis_status"] == "suspicious_empty_extraction"
+    assert result.processed_chunk_count == 1
+    assert not result.ready_for_synthesis
 
 
 def test_partial_chunk_failure_is_preserved_in_merge():
@@ -1090,9 +1238,10 @@ def test_stage4_controls_do_not_corrupt_stage3_success_on_exception(monkeypatch,
 
 
 class FakeOpenAIClient:
-    def __init__(self, responses, finish_reasons=None):
+    def __init__(self, responses, finish_reasons=None, usage=None):
         self.responses = list(responses)
         self.finish_reasons = list(finish_reasons or [])
+        self.usage = usage
         self.calls = []
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
 
@@ -1103,7 +1252,8 @@ class FakeOpenAIClient:
         if isinstance(response, Exception):
             raise response
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=response), finish_reason=finish_reason)]
+            choices=[SimpleNamespace(message=SimpleNamespace(content=response), finish_reason=finish_reason)],
+            usage=self.usage,
         )
 
 
@@ -1198,14 +1348,75 @@ def _chunk(chunk_id: str = "chunk_001") -> TextChunk:
     return TextChunk(id=chunk_id, pages=[1, 2], text=text, char_count=len(text))
 
 
+def _title_only_pages() -> list[PageText]:
+    text = "Stablecoin Systems\nWorking paper title page\nJuly 2026"
+    return [PageText(page=1, text=text, char_count=len(text))]
+
+
+def _title_only_chunk() -> TextChunk:
+    text = "[[page 1]]\n" + _title_only_pages()[0].text
+    return TextChunk(id="chunk_001", pages=[1], text=text, char_count=len(text))
+
+
+def _mixed_title_substantive_chunk() -> TextChunk:
+    title = "Stablecoin Systems\nWorking paper title page\nJuly 2026"
+    substantive = (
+        "Stablecoin systems involve issuers, users, custodians, reserve assets, redemption rights, "
+        "market trading, governance choices, operational controls, liquidity management, and failure "
+        "modes. The document explains how token issuance can follow deposits, how reserves may support "
+        "redemption, how stakeholders depend on custody arrangements, and how historical failures can "
+        "reveal weaknesses in disclosure, collateral quality, and liquidity under stress."
+    )
+    text = "[[page 1]]\n" + title + "\n[[page 2]]\n" + substantive
+    return TextChunk(id="chunk_001", pages=[1, 2], text=text, char_count=len(text))
+
+
 def _document():
     pages = _pages()
     return SimpleNamespace(filename="test.pdf", page_count=2, total_chars=sum(page.char_count for page in pages), pages=pages)
 
 
+def _fake_usage():
+    return SimpleNamespace(prompt_tokens=123, completion_tokens=666, total_tokens=789)
+
+
+def _empty_provider_payload(chunk: TextChunk, *, disposition: str = "supported_content") -> dict:
+    payload = {
+        "chunk_id": chunk.id,
+        "pages": chunk.pages,
+        "extraction_disposition": disposition,
+        "no_relevant_reason": None,
+        "document_profile": None,
+        "actors": [],
+        "resources": [],
+        "actor_relationships": [],
+        "claims": [],
+        "mechanisms": [],
+        "mechanism_relationships": [],
+        "evidence": [],
+        "assumptions": [],
+        "risks": [],
+        "metrics": [],
+        "uncertainties": [],
+        "glossary_terms": [],
+    }
+    if disposition == "no_relevant_content":
+        payload["no_relevant_reason"] = "title_or_cover_page"
+    return payload
+
+
+def _empty_canonical_payload(chunk: TextChunk) -> dict:
+    payload = _empty_provider_payload(chunk)
+    payload.pop("extraction_disposition", None)
+    payload.pop("no_relevant_reason", None)
+    return payload
+
+
 def _provider_payload_from_canonical(payload: dict, *, chunk: TextChunk | None = None) -> dict:
     chunk = chunk or _chunk(payload.get("chunk_id", "chunk_001"))
     converted = json.loads(json.dumps(payload))
+    converted["extraction_disposition"] = "supported_content"
+    converted["no_relevant_reason"] = None
 
     def convert_source_item(item: dict) -> dict:
         page = item.pop("page")

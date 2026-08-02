@@ -63,6 +63,29 @@ def build_page_chunks(
     return chunks
 
 
+def build_semantic_page_chunks(
+    pages: list[PageText],
+    *,
+    target_chars: int = DEFAULT_TARGET_CHUNK_CHARS,
+    max_chars: int = DEFAULT_MAX_CHUNK_CHARS,
+) -> list[TextChunk]:
+    """Build extraction chunks while retaining metadata-only pages in the document model."""
+    semantic_pages = [page for page in pages if not is_metadata_only_page(page)]
+    if not semantic_pages:
+        return build_page_chunks(pages, target_chars=target_chars, max_chars=max_chars)
+    return build_page_chunks(semantic_pages, target_chars=target_chars, max_chars=max_chars)
+
+
+def is_metadata_only_page(page: PageText) -> bool:
+    text = page.text.strip()
+    if not text:
+        return True
+    words = re.findall(r"[A-Za-z0-9]+", text)
+    if len(words) <= 12 and len(text) <= 160:
+        return True
+    return False
+
+
 def _page_segments(page: PageText, max_chars: int) -> list[str]:
     text = page.text.strip()
     if not text:

@@ -319,11 +319,13 @@ def _render_analysis_summary() -> None:
     counts = analysis_counts(merged)
     passed_count = sum(1 for item in map_results if item.passed)
     required_count = int(st.session_state.get("required_chunk_count") or len(map_results))
-    is_partial = st.session_state.get("analysis_status") == "partial_failure"
+    analysis_status = st.session_state.get("analysis_status")
+    is_partial = analysis_status in {"partial_failure", "suspicious_empty_extraction"}
     display_state = analysis_display_state(
         passed_count=passed_count,
         required_count=required_count,
         partial_failure=is_partial,
+        analysis_status=analysis_status,
     )
     st.subheader("Intermediate analysis summary")
     st.caption("Intermediate extraction - final narrative not yet synthesized.")
@@ -408,10 +410,9 @@ def _render_section_review() -> None:
                 preview = _section_preview(extract)
                 if preview:
                     st.caption(preview)
-            else:
-                error = _result_attr(result, "error", None)
-                if error:
-                    st.caption("error: " + error)
+            error = _result_attr(result, "error", None)
+            if error:
+                st.caption("error: " + error)
 
 
 def _render_structural_diagnostic(result) -> None:
@@ -421,6 +422,31 @@ def _render_structural_diagnostic(result) -> None:
         st.caption(f"JSON mode requested: {'yes' if diagnostic.json_mode_requested else 'no'}")
         if diagnostic.finish_reason:
             st.caption(f"finish reason: {diagnostic.finish_reason}")
+        if getattr(diagnostic, "truncated", False):
+            st.caption("truncated: yes")
+        token_usage = getattr(diagnostic, "token_usage", None)
+        if token_usage is not None:
+            usage_parts = []
+            if token_usage.prompt_tokens is not None:
+                usage_parts.append(f"prompt tokens: {token_usage.prompt_tokens}")
+            if token_usage.completion_tokens is not None:
+                usage_parts.append(f"completion tokens: {token_usage.completion_tokens}")
+            if token_usage.total_tokens is not None:
+                usage_parts.append(f"total tokens: {token_usage.total_tokens}")
+            if usage_parts:
+                st.caption("usage: " + " | ".join(usage_parts))
+        evidence_counts = getattr(diagnostic, "evidence_registry_size_by_page", ()) or ()
+        if evidence_counts:
+            st.caption(
+                "evidence registry: "
+                + ", ".join(f"p. {item.page}: {item.count}" for item in evidence_counts)
+            )
+        provider_counts = getattr(diagnostic, "provider_item_counts", ()) or ()
+        if provider_counts:
+            st.caption(
+                "provider item counts: "
+                + ", ".join(f"{item.field}: {item.count}" for item in provider_counts)
+            )
         if diagnostic.top_level_keys:
             st.caption("top-level keys: " + ", ".join(diagnostic.top_level_keys))
         if diagnostic.normalized_top_level_keys:

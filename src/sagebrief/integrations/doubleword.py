@@ -10,7 +10,7 @@ from typing import Any, Callable, Literal
 
 import httpx
 from openai import APIConnectionError, APITimeoutError, BadRequestError, OpenAI
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ..chunking import chunk_page_text_map
 from ..config import Settings
@@ -54,6 +54,8 @@ KEY_ALIASES = {
     "structureSummary": "structure_summary",
     "documentType": "document_type",
     "evidenceIds": "evidence_ids",
+    "extractionDisposition": "extraction_disposition",
+    "noRelevantReason": "no_relevant_reason",
 }
 
 EXTRACTION_TASKS: tuple[tuple[str, str], ...] = (
@@ -94,12 +96,32 @@ class JsonStructureEntry:
 
 
 @dataclass(frozen=True)
+class PageEvidenceCount:
+    page: int
+    count: int
+
+
+@dataclass(frozen=True)
+class ProviderItemCount:
+    field: str
+    count: int
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+
+@dataclass(frozen=True)
 class StructuralDiagnostic:
     failure_stage: Literal[
         "transport",
         "json_parse",
         "schema",
         "citation",
+        "semantic",
         "internal_application_error",
         "none",
     ]
@@ -112,12 +134,17 @@ class StructuralDiagnostic:
     json_mode_requested: bool = True
     error: str | None = None
     citation_failures: tuple[CitationGroundingDiagnostic, ...] = ()
+    evidence_registry_size_by_page: tuple[PageEvidenceCount, ...] = ()
+    provider_item_counts: tuple[ProviderItemCount, ...] = ()
+    token_usage: TokenUsage | None = None
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
 class ChatCompletionPayload:
     content: str
     finish_reason: str | None
+    token_usage: TokenUsage | None = None
 
 
 PROVIDER_MODEL_CONFIG = ConfigDict(extra="forbid")
@@ -206,6 +233,8 @@ class ProviderEvidenceSelection(ProviderEvidenceMixin):
 class ProviderSectionExtract(ProviderModel):
     chunk_id: str = Field(pattern=r"^chunk_[0-9]{3}$")
     pages: list[int] = Field(min_length=1)
+    extraction_disposition: Literal["supported_content", "no_relevant_content"]
+    no_relevant_reason: Literal["title_or_cover_page", "blank_or_non_text_page", "not_briefing_relevant"] | None = None
     document_profile: ProviderDocumentProfile | None = None
     actors: list[ProviderActor] = Field(default_factory=list)
     resources: list[ProviderResource] = Field(default_factory=list)
@@ -220,9 +249,29 @@ class ProviderSectionExtract(ProviderModel):
     uncertainties: list[ProviderUncertainty] = Field(default_factory=list)
     glossary_terms: list[ProviderGlossaryTerm] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def disposition_matches_items(self) -> "ProviderSectionExtract":
+        supported_item_count = _provider_supported_item_count(self)
+        if self.extraction_disposition == "supported_content":
+            if self.no_relevant_reason is not None:
+                raise ValueError("no_relevant_reason must be null for supported_content")
+            if supported_item_count == 0:
+                raise ValueError("supported_content requires at least one supported semantic item")
+        else:
+            if self.no_relevant_reason is None:
+                raise ValueError("no_relevant_content requires a no_relevant_reason")
+        return self
+
 
 class ProviderEvidenceResolutionError(ValueError):
     pass
+
+
+def _provider_supported_item_count(provider: ProviderSectionExtract) -> int:
+    total = 1 if provider.document_profile is not None else 0
+    for field_name in SECTION_LIST_FIELDS:
+        total += len(getattr(provider, field_name))
+    return total
 
 
 @dataclass(frozen=True)
@@ -454,6 +503,9 @@ def extract_section(
                     finish_reason=completion.finish_reason,
                     json_mode_requested=json_mode,
                     error="completion truncated before JSON parsing",
+                    evidence_registry_size_by_page=evidence_registry_counts(evidence_registry),
+                    token_usage=completion.token_usage,
+                    truncated=True,
                 )
                 return ExtractionJobResult(
                     chunk_id=chunk.id,
@@ -471,9 +523,32 @@ def extract_section(
                 failure_stage="none",
                 finish_reason=completion.finish_reason,
                 json_mode_requested=json_mode,
+                evidence_registry=evidence_registry,
+                token_usage=completion.token_usage,
             )
             extract = SectionExtract.model_validate(data)
             validate_section_extract(extract, chunk=chunk, pages=pages)
+            if is_suspicious_empty_extraction(chunk, evidence_registry, extract):
+                suspicious_diagnostic = structural_diagnostic(
+                    raw_data=raw_data,
+                    normalized_data=data,
+                    failure_stage="semantic",
+                    finish_reason=completion.finish_reason,
+                    json_mode_requested=json_mode,
+                    evidence_registry=evidence_registry,
+                    token_usage=completion.token_usage,
+                    error="content-bearing chunk returned no supported semantic items",
+                )
+                return ExtractionJobResult(
+                    chunk_id=chunk.id,
+                    extract=extract,
+                    error="suspicious empty extraction",
+                    automatic_retry_count=attempt,
+                    response_schema_validation_passed=True,
+                    citation_validation_passed=True,
+                    failure_category="suspicious_empty_extraction",
+                    structural_diagnostic=suspicious_diagnostic,
+                )
             return ExtractionJobResult(
                 chunk_id=chunk.id,
                 extract=extract,
@@ -508,6 +583,8 @@ def extract_section(
                 finish_reason=completion.finish_reason if completion is not None else None,
                 json_mode_requested=json_mode,
                 schema_issues=schema_issues,
+                evidence_registry=evidence_registry,
+                token_usage=completion.token_usage if completion is not None else None,
                 error="response schema validation failed",
             )
             if attempt < max_attempts - 1:
@@ -531,6 +608,8 @@ def extract_section(
                 failure_stage="schema",
                 finish_reason=completion.finish_reason if completion is not None else None,
                 json_mode_requested=json_mode,
+                evidence_registry=evidence_registry,
+                token_usage=completion.token_usage if completion is not None else None,
                 error=sanitize_provider_error(exc),
             )
             if attempt < max_attempts - 1:
@@ -556,6 +635,8 @@ def extract_section(
                 failure_stage="citation",
                 finish_reason=completion.finish_reason if completion is not None else None,
                 json_mode_requested=json_mode,
+                evidence_registry=evidence_registry,
+                token_usage=completion.token_usage if completion is not None else None,
                 error="citation validation failed",
                 citation_failures=exc.failures,
             )
@@ -601,6 +682,14 @@ def build_section_extract_messages(
     validate_request_chunk_context(chunk)
     evidence_registry = evidence_registry or build_evidence_registry(chunk)
     json_mode_line = "Return a JSON object only." if strict_json_only else "Use JSON mode and return one object."
+    evidence_counts = evidence_registry_counts(evidence_registry)
+    evidence_summary = ", ".join(f"page {item.page}: {item.count}" for item in evidence_counts) or "none"
+    substantive_note = ""
+    if {2, 3}.issubset(set(chunk.pages)) and any(item.page in {2, 3} and item.count for item in evidence_counts):
+        substantive_note = (
+            "Pages 2-3 contain substantive source material. Do not treat a title page within a multi-page "
+            "chunk as making the whole chunk non-substantive.\n"
+        )
     return [
         {
             "role": "system",
@@ -614,6 +703,11 @@ def build_section_extract_messages(
                 "evidence into one citation; cite multiple evidence_ids when multiple contiguous passages "
                 "are needed. "
                 "Use not_stated instead of guessing when a requested detail is absent. "
+                "Set extraction_disposition to supported_content when any briefing-relevant stablecoin "
+                "content is present. Set extraction_disposition to no_relevant_content only when the supplied "
+                "evidence contains no briefing-relevant material, and then choose no_relevant_reason from "
+                "title_or_cover_page, blank_or_non_text_page, or not_briefing_relevant. Omit an individual "
+                "unsupported item, not the entire extraction. "
                 "Keep the JSON compact: prefer the most important supported items and return no more than "
                 "eight items in any one array. "
                 f"{json_mode_line}"
@@ -624,11 +718,15 @@ def build_section_extract_messages(
             "content": (
                 f"Prompt version: {SECTION_EXTRACT_PROMPT_VERSION}\n"
                 f"Chunk ID: {chunk.id}\n"
-                f"Chunk pages: {chunk.pages!r}\n\n"
+                f"Chunk pages: {chunk.pages!r}\n"
+                f"Evidence passage counts by page: {evidence_summary}\n"
+                f"{substantive_note}\n"
                 "Extract document profile, actors and roles, actor/resource relationships, claims, "
                 "mechanism steps and directed relationships, assumptions, evidence, risks and trade-offs, "
                 "metrics and definitions, uncertainties, glossary terms, and supporting evidence IDs.\n\n"
-                "Return an object matching this shape exactly. Arrays may be empty, but any candidate item "
+                "Return an object matching this shape exactly. extraction_disposition is required. "
+                "If extraction_disposition is supported_content, return at least one directly supported "
+                "semantic item. Arrays may be empty, but any candidate item "
                 "must include evidence_ids selected from the supplied registry. Do not include page or quote "
                 "fields in semantic items. Do not invent IDs. Do not include unsupported items. "
                 "Do not include fields that are not shown in these examples. Candidate object examples: "
@@ -648,6 +746,7 @@ def build_section_extract_messages(
                 "structure; otherwise set it to null:\n"
                 "{"
                 '"chunk_id":"chunk_001","pages":[1],'
+                '"extraction_disposition":"no_relevant_content","no_relevant_reason":"title_or_cover_page",'
                 '"document_profile":null,'
                 '"actors":[],"resources":[],"actor_relationships":[],"claims":[],"mechanisms":[],'
                 '"mechanism_relationships":[],"evidence":[],"assumptions":[],'
@@ -885,6 +984,8 @@ def structural_diagnostic(
     schema_issues: tuple[SchemaValidationIssue, ...] = (),
     error: str | None = None,
     citation_failures: tuple[CitationGroundingDiagnostic, ...] = (),
+    evidence_registry: list[EvidencePassage] | None = None,
+    token_usage: TokenUsage | None = None,
 ) -> StructuralDiagnostic:
     return StructuralDiagnostic(
         failure_stage=failure_stage,
@@ -897,7 +998,66 @@ def structural_diagnostic(
         json_mode_requested=json_mode_requested,
         error=error,
         citation_failures=citation_failures,
+        evidence_registry_size_by_page=evidence_registry_counts(evidence_registry or ()),
+        provider_item_counts=provider_item_counts(raw_data),
+        token_usage=token_usage,
+        truncated=finish_reason == "length",
     )
+
+
+def evidence_registry_counts(registry: list[EvidencePassage] | tuple[EvidencePassage, ...]) -> tuple[PageEvidenceCount, ...]:
+    counts: dict[int, int] = {}
+    for passage in registry:
+        counts[passage.page] = counts.get(passage.page, 0) + 1
+    return tuple(PageEvidenceCount(page=page, count=counts[page]) for page in sorted(counts))
+
+
+def provider_item_counts(payload: dict[str, Any] | None) -> tuple[ProviderItemCount, ...]:
+    if not isinstance(payload, dict):
+        return ()
+    normalized = _normalize_key_aliases(payload)
+    counts: list[ProviderItemCount] = [
+        ProviderItemCount("document_profile", 1 if normalized.get("document_profile") else 0)
+    ]
+    for field_name in SECTION_LIST_FIELDS:
+        value = normalized.get(field_name)
+        counts.append(ProviderItemCount(field_name, len(value) if isinstance(value, list) else 0))
+    return tuple(counts)
+
+
+def is_suspicious_empty_extraction(
+    chunk: TextChunk,
+    evidence_registry: list[EvidencePassage],
+    extract: SectionExtract,
+) -> bool:
+    return (
+        bool(evidence_registry)
+        and chunk_has_substantive_text(chunk, evidence_registry)
+        and section_extract_supported_item_count(extract) == 0
+    )
+
+
+def section_extract_supported_item_count(extract: SectionExtract) -> int:
+    total = 1 if extract.document_profile is not None else 0
+    for field_name in SECTION_LIST_FIELDS:
+        total += len(getattr(extract, field_name))
+    return total
+
+
+def chunk_has_substantive_text(chunk: TextChunk, evidence_registry: list[EvidencePassage]) -> bool:
+    passages_by_page = {item.page: 0 for item in evidence_registry}
+    for item in evidence_registry:
+        passages_by_page[item.page] += 1
+    page_map = chunk_page_text_map(chunk)
+    for page, text in page_map.items():
+        if _page_has_substantive_text(text, passages_by_page.get(page, 0)):
+            return True
+    return False
+
+
+def _page_has_substantive_text(text: str, passage_count: int) -> bool:
+    words = re.findall(r"[A-Za-z0-9]+", text)
+    return len(words) >= 60 or len(text.strip()) >= 400 or passage_count >= 4
 
 
 def _strip_markdown_json_fence(payload: str) -> str:
@@ -1102,7 +1262,7 @@ def _chat_completion_content(
     messages: list[dict[str, str]],
     response_format: dict[str, str] | None,
     max_tokens: int,
-) -> str:
+) -> ChatCompletionPayload:
     kwargs = {
         "model": model,
         "messages": messages,
@@ -1116,6 +1276,7 @@ def _chat_completion_content(
     return ChatCompletionPayload(
         content=choice.message.content or "",
         finish_reason=getattr(choice, "finish_reason", None),
+        token_usage=_token_usage_from_response(response),
     )
 
 
@@ -1129,3 +1290,14 @@ def _create_chat_completion_with_transport_retries(client: OpenAI, kwargs: dict)
             delay = TRANSPORT_RETRY_BASE_SECONDS * (2**attempt) + random.uniform(0, 0.2)
             time.sleep(delay)
     raise RuntimeError("unreachable transport retry state")
+
+
+def _token_usage_from_response(response: object) -> TokenUsage | None:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None
+    return TokenUsage(
+        prompt_tokens=getattr(usage, "prompt_tokens", None),
+        completion_tokens=getattr(usage, "completion_tokens", None),
+        total_tokens=getattr(usage, "total_tokens", None),
+    )
