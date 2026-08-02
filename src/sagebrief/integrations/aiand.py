@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 from openai import OpenAI
 
@@ -13,6 +14,12 @@ class ProviderConfigError(ValueError):
 
 class ModelUnavailableError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class KimiCompletion:
+    content: str
+    finish_reason: str | None
 
 
 def list_aiand_models(settings: Settings) -> list[str]:
@@ -63,7 +70,7 @@ def aiand_client(settings: Settings) -> OpenAI:
     return OpenAI(
         api_key=settings.aiand_api_key,
         base_url=settings.aiand_base_url,
-        timeout=settings.request_timeout_seconds,
+        timeout=max(settings.request_timeout_seconds, 300),
     )
 
 
@@ -72,18 +79,19 @@ def kimi_json_completion(
     *,
     messages: list[dict[str, str]],
     response_format: dict[str, str] | None = None,
-) -> str:
+) -> KimiCompletion:
     client = aiand_client(settings)
     kwargs = {
         "model": settings.aiand_model,
         "messages": messages,
-        "max_tokens": settings.aiand_synthesis_max_completion_tokens,
+        "max_completion_tokens": settings.aiand_synthesis_max_completion_tokens,
         "temperature": 0,
     }
     if response_format is not None:
         kwargs["response_format"] = response_format
     response = client.chat.completions.create(**kwargs)
-    return response.choices[0].message.content or ""
+    choice = response.choices[0]
+    return KimiCompletion(content=choice.message.content or "", finish_reason=choice.finish_reason)
 
 
 def parse_json_object(payload: str) -> dict:

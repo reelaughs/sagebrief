@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -27,10 +28,16 @@ from sagebrief.pipeline import (
     load_validated_fixture,
     run_doubleword_analysis,
     store_analysis_state,
+    store_briefing_state,
     store_extraction_state,
 )
+from sagebrief.synthesis import (
+    sanitize_synthesis_error,
+    synthesize_briefing_with_kimi,
+    synthesis_cache_key,
+)
 from sagebrief.ui.render import render_briefing
-from sagebrief.validation import BriefingValidationError
+from sagebrief.validation import BriefingValidationError, schema_path
 
 
 FIXTURE_PATH = ROOT / "tests" / "fixtures" / "valid_briefing.json"
@@ -52,7 +59,7 @@ def main() -> None:
     if extracted_document is not None and document_chunks:
         _render_extraction_summary(extracted_document, document_chunks)
         _render_analysis_controls(extracted_document, document_chunks)
-        briefing = st.session_state.get("briefing")
+        briefing = st.session_state.get("briefing_result") or st.session_state.get("briefing")
         if briefing is not None:
             render_briefing(briefing, is_fixture=False)
     elif show_fixture:
@@ -181,6 +188,7 @@ def _render_extraction_summary(extracted_document, document_chunks: list) -> Non
     columns[0].metric("Pages", extracted_document.page_count)
     columns[1].metric("Characters", f"{extracted_document.total_character_count:,}")
     columns[2].metric("Chunks", len(document_chunks))
+    _render_development_build_info()
 
 
 def _render_analysis_controls(extracted_document, document_chunks: list) -> None:
@@ -204,6 +212,8 @@ def _render_analysis_controls(extracted_document, document_chunks: list) -> None
             retry_label = _retry_failed_label(failed_chunks)
             if st.button(retry_label):
                 _run_analysis(extracted_document, document_chunks, settings, retry_chunk_ids=set(failed_chunks))
+        if _analysis_ready_for_synthesis():
+            _render_synthesis_controls(extracted_document, settings)
         if st.button("Run analysis again"):
             st.session_state["confirm_replace_analysis"] = True
         if st.session_state.get("confirm_replace_analysis"):
@@ -249,12 +259,61 @@ def _run_analysis(extracted_document, document_chunks: list, settings: Settings,
         _render_section_review()
     except Exception as exc:
         progress.empty()
+        st.session_state["analysis_error"] = sanitize_provider_error(exc)
         st.error(sanitize_provider_error(exc))
 
 
-def _render_analysis_summary() -> None:
+def _render_synthesis_controls(extracted_document, settings: Settings) -> None:
     merged = st.session_state.get("merged_analysis")
-    map_results = st.session_state.get("section_map_results") or []
+    document_hash = st.session_state.get("document_hash") or ""
+    if merged is None:
+        return
+    current_cache_key = synthesis_cache_key(
+        document_hash=document_hash,
+        merged=merged,
+        model_id=settings.aiand_model,
+    )
+    if st.session_state.get("briefing") is not None and st.session_state.get("synthesis_cache_key") == current_cache_key:
+        st.success("Briefing generated from validated section analysis.")
+        return
+    running = bool(st.session_state.get("synthesis_running"))
+    if st.button("Generate briefing", disabled=running):
+        _run_synthesis(extracted_document, merged, document_hash, settings)
+
+
+def _run_synthesis(extracted_document, merged, document_hash: str, settings: Settings) -> None:
+    st.session_state["synthesis_running"] = True
+    st.info(
+        "Synthesizing source-grounded briefing with Kimi... "
+        "This reasoning model may take a few minutes."
+    )
+    try:
+        with st.spinner("Synthesizing source-grounded briefing with Kimi..."):
+            result = synthesize_briefing_with_kimi(
+                document=extracted_document,
+                merged=merged,
+                document_hash=document_hash,
+                settings=settings,
+                schema_path=schema_path(),
+            )
+        store_briefing_state(st.session_state, result.briefing, cache_key=result.cache_key)
+        if result.repair_used:
+            st.warning("Briefing generated after one validation repair.")
+        else:
+            st.success("Briefing generated.")
+    except Exception as exc:
+        st.session_state["briefing"] = None
+        st.session_state["synthesis_status"] = "failed"
+        st.session_state["synthesis_error"] = sanitize_synthesis_error(exc)
+        st.error("Synthesis failed: " + st.session_state["synthesis_error"])
+    finally:
+        st.session_state["synthesis_running"] = False
+
+
+def _render_analysis_summary() -> None:
+    analysis_result = st.session_state.get("analysis_result")
+    merged = analysis_result.merged if analysis_result is not None else st.session_state.get("merged_analysis")
+    map_results = analysis_result.map_results if analysis_result is not None else st.session_state.get("section_map_results") or []
     if merged is None:
         return
     counts = analysis_counts(merged)
@@ -465,13 +524,19 @@ def _ensure_session_defaults() -> None:
     st.session_state.setdefault("extraction_status", None)
     st.session_state.setdefault("uploaded_file_key", None)
     st.session_state.setdefault("analysis_cache_key", None)
+    st.session_state.setdefault("analysis_result", None)
+    st.session_state.setdefault("analysis_error", None)
     st.session_state.setdefault("section_map_results", [])
     st.session_state.setdefault("merged_analysis", None)
     st.session_state.setdefault("analysis_status", None)
     st.session_state.setdefault("confirm_replace_analysis", False)
     st.session_state.setdefault("required_chunk_count", 0)
     st.session_state.setdefault("briefing", None)
+    st.session_state.setdefault("briefing_result", None)
     st.session_state.setdefault("synthesis_status", None)
+    st.session_state.setdefault("synthesis_error", None)
+    st.session_state.setdefault("synthesis_cache_key", None)
+    st.session_state.setdefault("synthesis_running", False)
     _clear_incompatible_analysis_state()
     st.session_state.setdefault("analysis_state_version", ANALYSIS_STATE_VERSION)
 
@@ -495,23 +560,35 @@ def _clear_extraction_state() -> None:
     st.session_state["extraction_status"] = None
     st.session_state["uploaded_file_key"] = None
     st.session_state["analysis_cache_key"] = None
+    st.session_state["analysis_result"] = None
+    st.session_state["analysis_error"] = None
     st.session_state["section_map_results"] = []
     st.session_state["merged_analysis"] = None
     st.session_state["analysis_status"] = None
     st.session_state["confirm_replace_analysis"] = False
     st.session_state["required_chunk_count"] = 0
     st.session_state["briefing"] = None
+    st.session_state["briefing_result"] = None
     st.session_state["synthesis_status"] = None
+    st.session_state["synthesis_error"] = None
+    st.session_state["synthesis_cache_key"] = None
+    st.session_state["synthesis_running"] = False
 
 
 def _clear_analysis_state() -> None:
     st.session_state["analysis_cache_key"] = None
+    st.session_state["analysis_result"] = None
+    st.session_state["analysis_error"] = None
     st.session_state["section_map_results"] = []
     st.session_state["merged_analysis"] = None
     st.session_state["analysis_status"] = None
     st.session_state["confirm_replace_analysis"] = False
     st.session_state["briefing"] = None
+    st.session_state["briefing_result"] = None
     st.session_state["synthesis_status"] = None
+    st.session_state["synthesis_error"] = None
+    st.session_state["synthesis_cache_key"] = None
+    st.session_state["synthesis_running"] = False
     st.session_state["analysis_state_version"] = ANALYSIS_STATE_VERSION
 
 
@@ -534,6 +611,56 @@ def _result_passed(result) -> bool:
         return bool(getattr(result, "passed"))
     except Exception:
         return False
+
+
+def _analysis_ready_for_synthesis() -> bool:
+    analysis_result = st.session_state.get("analysis_result")
+    map_results = analysis_result.map_results if analysis_result is not None else st.session_state.get("section_map_results") or []
+    required_count = (
+        analysis_result.required_chunk_count
+        if analysis_result is not None
+        else int(st.session_state.get("required_chunk_count") or len(map_results))
+    )
+    return (
+        bool(map_results)
+        and len(map_results) == required_count
+        and all(_result_passed(result) for result in map_results)
+        and st.session_state.get("analysis_status") == "ready_for_synthesis"
+    )
+
+
+def _render_development_build_info() -> None:
+    with st.expander("Development build info", expanded=False):
+        st.caption(f"build: {_build_identifier()}")
+        st.caption(f"analysis state version: {ANALYSIS_STATE_VERSION}")
+        st.caption(f"analysis status: {st.session_state.get('analysis_status') or 'not run'}")
+        st.caption(f"synthesis status: {st.session_state.get('synthesis_status') or 'not run'}")
+
+
+def _build_identifier() -> str:
+    commit = _git_output(["git", "rev-parse", "--short", "HEAD"]) or "unknown"
+    dirty = _git_output(["git", "status", "--short"])
+    suffix = " + uncommitted changes" if dirty else ""
+    return commit + suffix
+
+
+def _build_commit() -> str:
+    return _git_output(["git", "rev-parse", "--short", "HEAD"]) or "unknown"
+
+
+def _git_output(command: list[str]) -> str | None:
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=2,
+        )
+    except Exception:
+        return None
+    return completed.stdout.strip()
 
 
 if __name__ == "__main__":

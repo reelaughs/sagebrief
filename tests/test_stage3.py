@@ -24,9 +24,11 @@ from sagebrief.integrations.doubleword import (
 from sagebrief.merge import merge_section_extracts
 from sagebrief.models import PageText, SectionExtract, TextChunk
 from sagebrief.pipeline import (
+    AnalysisPipelineResult,
     analysis_cache_key,
     analysis_display_state,
     cached_analysis_result,
+    extract_upload_to_pipeline,
     run_doubleword_analysis,
     store_analysis_state,
 )
@@ -722,6 +724,84 @@ def test_actor_versus_resource_classification_is_preserved():
     assert {resource.title for resource in merged.resources} == {"Reserves", "Stablecoins"}
 
 
+def test_stage4_controls_do_not_corrupt_stage3_success_on_exception(monkeypatch, fixtures_dir):
+    import app
+
+    fake_st = FakeStreamlit()
+    fake_st.clicked_labels = set()
+    monkeypatch.setattr(app, "st", fake_st)
+
+    extraction = extract_upload_to_pipeline((fixtures_dir / "minimal.pdf").read_bytes(), filename="minimal.pdf")
+    session_state = fake_st.session_state
+    app.store_extraction_state(session_state, extraction)
+    app._ensure_session_defaults()
+
+    extract_one = SectionExtract.model_validate(_valid_payload(chunk_id="chunk_001"))
+    extract_two = SectionExtract.model_validate(_valid_payload(chunk_id="chunk_002"))
+    merged = merge_section_extracts(
+        [extract_one, extract_two],
+        prompt_version="v1",
+        model="doubleword-model",
+        document_hash=extraction.document_hash,
+    )
+    analysis_result = AnalysisPipelineResult(
+        cache_key="analysis-cache",
+        map_results=[
+            ExtractionJobResult(
+                chunk_id="chunk_001",
+                extract=extract_one,
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            ),
+            ExtractionJobResult(
+                chunk_id="chunk_002",
+                extract=extract_two,
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            ),
+        ],
+        merged=merged,
+        required_chunk_count=2,
+    )
+
+    monkeypatch.setattr(app, "run_doubleword_analysis", lambda **_kwargs: analysis_result)
+    kimi_calls = 0
+
+    def broken_synthesis(**_kwargs):
+        nonlocal kimi_calls
+        kimi_calls += 1
+        raise RuntimeError("synthetic synthesis failure")
+
+    monkeypatch.setattr(app, "synthesize_briefing_with_kimi", broken_synthesis)
+
+    app._run_analysis(extraction.document, extraction.chunks, _settings())
+
+    assert session_state["analysis_status"] == "ready_for_synthesis"
+    assert session_state["analysis_result"] is analysis_result
+    assert app._analysis_ready_for_synthesis()
+
+    app._render_synthesis_controls(extraction.document, _settings())
+
+    assert "Generate briefing" in fake_st.buttons
+    assert kimi_calls == 0
+    assert session_state["analysis_result"] is analysis_result
+
+    fake_st.clicked_labels = {"Generate briefing"}
+    app._render_synthesis_controls(extraction.document, _settings())
+
+    assert kimi_calls == 1
+    assert session_state["synthesis_status"] == "failed"
+    assert session_state["analysis_status"] == "ready_for_synthesis"
+    assert session_state["analysis_result"] is analysis_result
+    assert session_state["section_map_results"] == analysis_result.map_results
+    assert session_state["merged_analysis"] == analysis_result.merged
+
+    app._ensure_session_defaults()
+
+    assert session_state["analysis_result"] is analysis_result
+    assert session_state["analysis_status"] == "ready_for_synthesis"
+
+
 class FakeOpenAIClient:
     def __init__(self, responses, finish_reasons=None):
         self.responses = list(responses)
@@ -746,6 +826,8 @@ class FakeStreamlit:
         self.captions = []
         self.markdowns = []
         self.writes = []
+        self.buttons = []
+        self.clicked_labels = set()
 
     def expander(self, _label, **_kwargs):
         return self
@@ -764,6 +846,28 @@ class FakeStreamlit:
 
     def write(self, value):
         self.writes.append(str(value))
+
+    def empty(self):
+        return self
+
+    def info(self, value):
+        self.captions.append(str(value))
+
+    def success(self, value):
+        self.captions.append(str(value))
+
+    def warning(self, value):
+        self.captions.append(str(value))
+
+    def error(self, value):
+        self.captions.append(str(value))
+
+    def button(self, label, **_kwargs):
+        self.buttons.append(label)
+        return label in self.clicked_labels
+
+    def spinner(self, _label):
+        return self
 
 
 def _settings(*, max_parallel: int = 4, model: str = "doubleword-model") -> Settings:

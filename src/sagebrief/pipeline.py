@@ -86,7 +86,13 @@ def store_extraction_state(
     session_state["analysis_cache_key"] = None
     session_state["section_map_results"] = []
     session_state["merged_analysis"] = None
+    session_state["analysis_result"] = None
+    session_state["analysis_error"] = None
     session_state["analysis_status"] = None
+    session_state["briefing_result"] = None
+    session_state["synthesis_error"] = None
+    session_state["synthesis_status"] = None
+    session_state["synthesis_cache_key"] = None
 
 
 def run_doubleword_analysis(
@@ -152,16 +158,32 @@ def cached_analysis_result(
 def store_analysis_state(
     session_state: MutableMapping[str, Any], result: AnalysisPipelineResult
 ) -> None:
+    session_state["analysis_result"] = result
+    session_state["analysis_error"] = None
     session_state["analysis_cache_key"] = result.cache_key
     session_state["section_map_results"] = result.map_results
     session_state["merged_analysis"] = result.merged
     session_state["required_chunk_count"] = result.required_chunk_count
     session_state["analysis_status"] = result.analysis_status
+    session_state["briefing"] = None
+    session_state["briefing_result"] = None
+    session_state["synthesis_status"] = None
+    session_state["synthesis_error"] = None
+    session_state["synthesis_cache_key"] = None
 
 
-def store_briefing_state(session_state: MutableMapping[str, Any], briefing: Briefing) -> None:
+def store_briefing_state(
+    session_state: MutableMapping[str, Any],
+    briefing: Briefing,
+    *,
+    cache_key: str | None = None,
+) -> None:
     session_state["briefing"] = briefing
+    session_state["briefing_result"] = briefing
     session_state["synthesis_status"] = "passed"
+    session_state["synthesis_error"] = None
+    if cache_key is not None:
+        session_state["synthesis_cache_key"] = cache_key
 
 
 def analysis_cache_key(document_hash: str, model: str, prompt_version: str) -> str:
