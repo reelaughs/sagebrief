@@ -1715,6 +1715,11 @@ def test_stage4_controls_do_not_corrupt_stage3_success_on_exception(monkeypatch,
 
     assert kimi_calls == 1
     assert session_state["synthesis_status"] == "failed"
+    assert session_state["synthesis_initial_kimi_calls"] == 1
+    assert session_state["synthesis_automatic_kimi_retries"] == 0
+    assert session_state["synthesis_validation_repairs"] == 0
+    assert session_state["synthesis_attempt"]["status"] == "failed"
+    assert session_state["synthesis_attempt"]["terminal_stage"] == "schema validation"
     assert session_state["synthesis_finish_reason"] == "stop"
     assert session_state["synthesis_prompt_tokens"] == 101
     assert session_state["synthesis_completion_tokens"] == 202
@@ -1811,6 +1816,8 @@ def test_stage4_generate_click_runs_once_and_rerender_uses_cache(monkeypatch, fi
     assert session_state["synthesis_initial_kimi_calls"] == 1
     assert session_state["synthesis_automatic_kimi_retries"] == 0
     assert session_state["synthesis_validation_repairs"] == 0
+    assert session_state["synthesis_attempt"]["status"] == "completed"
+    assert session_state["synthesis_attempt"]["terminal_stage"] == "completed"
     assert session_state["analysis_status"] == "ready_for_synthesis"
     assert not any("validation repair" in item for item in fake_st.captions)
 
@@ -1819,6 +1826,70 @@ def test_stage4_generate_click_runs_once_and_rerender_uses_cache(monkeypatch, fi
 
     assert calls == 1
     assert any("Briefing generated from validated section analysis." in item for item in fake_st.captions)
+
+
+def test_stage4_transport_exception_after_generate_counts_one_call(monkeypatch, fixtures_dir):
+    import app
+
+    fake_st = FakeStreamlit()
+    monkeypatch.setattr(app, "st", fake_st)
+
+    extraction, analysis_result, _briefing = _ready_stage4_state(fixtures_dir)
+    app.store_extraction_state(fake_st.session_state, extraction)
+    store_analysis_state(fake_st.session_state, analysis_result)
+    fake_st.session_state["analysis_state_version"] = app.ANALYSIS_STATE_VERSION
+    app._ensure_session_defaults()
+
+    def transport_failure(**_kwargs):
+        raise RuntimeError("synthetic transport failure")
+
+    monkeypatch.setattr(app, "synthesize_briefing_with_kimi", transport_failure)
+    monkeypatch.setattr(app, "synthesis_cache_key", lambda **_kwargs: "stage4-cache")
+
+    fake_st.clicked_labels = {"Generate briefing"}
+    app._render_synthesis_controls(extraction.document, _settings())
+
+    assert fake_st.session_state["synthesis_status"] == "failed"
+    assert fake_st.session_state["synthesis_initial_kimi_calls"] == 1
+    assert fake_st.session_state["synthesis_automatic_kimi_retries"] == 0
+    assert fake_st.session_state["synthesis_validation_repairs"] == 0
+    assert fake_st.session_state["synthesis_attempt"]["terminal_stage"] == "RuntimeError"
+    assert fake_st.session_state["analysis_status"] == "ready_for_synthesis"
+
+
+def test_stage4_second_explicit_generate_creates_distinct_attempt(monkeypatch, fixtures_dir):
+    import app
+
+    fake_st = FakeStreamlit()
+    monkeypatch.setattr(app, "st", fake_st)
+
+    extraction, analysis_result, _briefing = _ready_stage4_state(fixtures_dir)
+    app.store_extraction_state(fake_st.session_state, extraction)
+    store_analysis_state(fake_st.session_state, analysis_result)
+    fake_st.session_state["analysis_state_version"] = app.ANALYSIS_STATE_VERSION
+    app._ensure_session_defaults()
+    calls = 0
+
+    def failing_synthesis(**_kwargs):
+        nonlocal calls
+        calls += 1
+        raise SynthesisError("schema validation", f"synthetic failure {calls}")
+
+    monkeypatch.setattr(app, "synthesize_briefing_with_kimi", failing_synthesis)
+    monkeypatch.setattr(app, "synthesis_cache_key", lambda **_kwargs: "stage4-cache")
+
+    fake_st.clicked_labels = {"Generate briefing"}
+    app._render_synthesis_controls(extraction.document, _settings())
+    first_id = fake_st.session_state["synthesis_attempt"]["attempt_id"]
+
+    app._render_synthesis_controls(extraction.document, _settings())
+    second_id = fake_st.session_state["synthesis_attempt"]["attempt_id"]
+
+    assert calls == 2
+    assert first_id != second_id
+    history_ids = [item["attempt_id"] for item in fake_st.session_state["synthesis_attempt_history"]]
+    assert history_ids == [first_id, second_id]
+    assert fake_st.session_state["analysis_status"] == "ready_for_synthesis"
 
 
 def test_stage4_stage3_retry_metadata_does_not_affect_synthesis_label(monkeypatch, fixtures_dir):

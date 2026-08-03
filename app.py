@@ -5,6 +5,7 @@ import sys
 import hashlib
 import inspect
 import os
+import uuid
 from pathlib import Path
 
 import streamlit as st
@@ -299,6 +300,7 @@ def _render_synthesis_controls(extracted_document, settings: Settings) -> None:
 
 def _run_synthesis(extracted_document, merged, document_hash: str, settings: Settings) -> None:
     st.session_state["synthesis_running"] = True
+    _start_synthesis_attempt(document_hash)
     st.info(
         "Synthesizing source-grounded briefing with Kimi... "
         "This reasoning model may take a few minutes."
@@ -591,6 +593,8 @@ def _ensure_session_defaults() -> None:
     st.session_state.setdefault("synthesis_initial_kimi_calls", 0)
     st.session_state.setdefault("synthesis_automatic_kimi_retries", 0)
     st.session_state.setdefault("synthesis_validation_repairs", 0)
+    st.session_state.setdefault("synthesis_attempt", None)
+    st.session_state.setdefault("synthesis_attempt_history", [])
     _clear_incompatible_analysis_state()
     _clear_incompatible_synthesis_state()
     st.session_state.setdefault("analysis_state_version", ANALYSIS_STATE_VERSION)
@@ -696,6 +700,13 @@ def _render_development_build_info() -> None:
         st.caption(f"initial Kimi calls: {st.session_state.get('synthesis_initial_kimi_calls') or 0}")
         st.caption(f"automatic Kimi retries: {st.session_state.get('synthesis_automatic_kimi_retries') or 0}")
         st.caption(f"validation repairs: {st.session_state.get('synthesis_validation_repairs') or 0}")
+        attempt = st.session_state.get("synthesis_attempt") or {}
+        if attempt:
+            st.caption(f"synthesis attempt ID: {attempt.get('attempt_id')}")
+            st.caption(f"synthesis terminal stage: {attempt.get('terminal_stage') or 'not run'}")
+            st.caption(f"synthesis attempt status: {attempt.get('status') or 'not run'}")
+            if attempt.get("sanitized_error"):
+                st.caption(f"synthesis sanitized error: {attempt.get('sanitized_error')}")
         if st.session_state.get("synthesis_finish_reason") is not None:
             st.caption(f"synthesis finish reason: {st.session_state.get('synthesis_finish_reason')}")
         usage = {
@@ -733,16 +744,36 @@ def _store_synthesis_metadata(result) -> None:
     st.session_state["synthesis_prompt_tokens"] = getattr(result, "prompt_tokens", None)
     st.session_state["synthesis_completion_tokens"] = getattr(result, "completion_tokens", None)
     st.session_state["synthesis_total_tokens"] = getattr(result, "total_tokens", None)
+    _complete_synthesis_attempt(
+        status="completed",
+        terminal_stage="completed",
+        finish_reason=getattr(result, "finish_reason", None),
+        prompt_tokens=getattr(result, "prompt_tokens", None),
+        completion_tokens=getattr(result, "completion_tokens", None),
+        total_tokens=getattr(result, "total_tokens", None),
+    )
 
 
 def _store_synthesis_error_metadata(exc: Exception) -> None:
     st.session_state["synthesis_state_version"] = SYNTHESIS_STATE_VERSION
     st.session_state["synthesis_contract_version"] = SYNTHESIS_CONTRACT_VERSION
     st.session_state["synthesis_build_fingerprint"] = _runtime_fingerprint()
+    st.session_state["synthesis_initial_kimi_calls"] = max(1, int(st.session_state.get("synthesis_initial_kimi_calls") or 0))
+    st.session_state["synthesis_automatic_kimi_retries"] = 0
+    st.session_state["synthesis_validation_repairs"] = 0
     st.session_state["synthesis_finish_reason"] = getattr(exc, "finish_reason", None)
     st.session_state["synthesis_prompt_tokens"] = getattr(exc, "prompt_tokens", None)
     st.session_state["synthesis_completion_tokens"] = getattr(exc, "completion_tokens", None)
     st.session_state["synthesis_total_tokens"] = getattr(exc, "total_tokens", None)
+    _complete_synthesis_attempt(
+        status="failed",
+        terminal_stage=getattr(exc, "stage", type(exc).__name__),
+        sanitized_error=sanitize_synthesis_error(exc),
+        finish_reason=getattr(exc, "finish_reason", None),
+        prompt_tokens=getattr(exc, "prompt_tokens", None),
+        completion_tokens=getattr(exc, "completion_tokens", None),
+        total_tokens=getattr(exc, "total_tokens", None),
+    )
 
 
 def _clear_synthesis_metadata() -> None:
@@ -756,6 +787,7 @@ def _clear_synthesis_metadata() -> None:
     st.session_state["synthesis_prompt_tokens"] = None
     st.session_state["synthesis_completion_tokens"] = None
     st.session_state["synthesis_total_tokens"] = None
+    st.session_state["synthesis_attempt"] = None
 
 
 def _assert_valid_synthesis_accounting() -> None:
@@ -767,6 +799,71 @@ def _assert_valid_synthesis_accounting() -> None:
         raise RuntimeError("internal-state error: unexpected Kimi retry count")
     if st.session_state.get("synthesis_validation_repairs") != 0:
         raise RuntimeError("internal-state error: unexpected synthesis validation repair count")
+
+
+def _start_synthesis_attempt(document_hash: str) -> None:
+    attempt = {
+        "attempt_id": f"syn_{uuid.uuid4().hex[:12]}",
+        "document_hash": document_hash,
+        "synthesis_contract_version": SYNTHESIS_CONTRACT_VERSION,
+        "runtime_fingerprint": _runtime_fingerprint(),
+        "initial_kimi_calls": 1,
+        "automatic_kimi_retries": 0,
+        "validation_repairs": 0,
+        "terminal_stage": "provider_call",
+        "sanitized_error": None,
+        "finish_reason": None,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+        "status": "running",
+    }
+    st.session_state["synthesis_attempt"] = attempt
+    st.session_state.setdefault("synthesis_attempt_history", [])
+    st.session_state["synthesis_initial_kimi_calls"] = 1
+    st.session_state["synthesis_automatic_kimi_retries"] = 0
+    st.session_state["synthesis_validation_repairs"] = 0
+    st.session_state["synthesis_contract_version"] = SYNTHESIS_CONTRACT_VERSION
+    st.session_state["synthesis_build_fingerprint"] = attempt["runtime_fingerprint"]
+
+
+def _complete_synthesis_attempt(
+    *,
+    status: str,
+    terminal_stage: str,
+    sanitized_error: str | None = None,
+    finish_reason: str | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    total_tokens: int | None = None,
+) -> None:
+    attempt = dict(st.session_state.get("synthesis_attempt") or {})
+    if not attempt:
+        attempt = {
+            "attempt_id": f"syn_{uuid.uuid4().hex[:12]}",
+            "document_hash": st.session_state.get("document_hash") or "",
+            "synthesis_contract_version": SYNTHESIS_CONTRACT_VERSION,
+            "runtime_fingerprint": _runtime_fingerprint(),
+            "initial_kimi_calls": int(st.session_state.get("synthesis_initial_kimi_calls") or 0),
+            "automatic_kimi_retries": int(st.session_state.get("synthesis_automatic_kimi_retries") or 0),
+            "validation_repairs": int(st.session_state.get("synthesis_validation_repairs") or 0),
+        }
+    attempt.update(
+        {
+            "terminal_stage": terminal_stage,
+            "sanitized_error": sanitized_error,
+            "finish_reason": finish_reason,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "status": status,
+        }
+    )
+    st.session_state["synthesis_attempt"] = attempt
+    history = list(st.session_state.get("synthesis_attempt_history") or [])
+    history = [item for item in history if item.get("attempt_id") != attempt.get("attempt_id")]
+    history.append(dict(attempt))
+    st.session_state["synthesis_attempt_history"] = history
 
 
 def _clear_incompatible_synthesis_state() -> None:

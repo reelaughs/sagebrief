@@ -81,7 +81,12 @@ def synthesize_briefing_with_kimi(
     messages = _messages(document=document, merged=merged, registry=registry, schema=schema)
     completion_result = _call_kimi(settings, completion, messages)
     try:
-        briefing = _validate_payload(completion_result.content, document=document, registry=registry)
+        briefing = _validate_payload(
+            completion_result.content,
+            document=document,
+            registry=registry,
+            document_hash=document_hash,
+        )
     except SynthesisError as exc:
         raise _with_completion_metadata(exc, completion_result) from exc
     return SynthesisResult(
@@ -111,6 +116,11 @@ def build_allowed_citation_registry(citations: Iterable[CitationRecord]) -> list
             )
         )
     return registry
+
+
+def deterministic_briefing_id(document_hash: str, *, contract_version: str = SYNTHESIS_CONTRACT_VERSION) -> str:
+    digest = hashlib.sha256(f"{document_hash}:{contract_version}".encode("utf-8")).hexdigest()
+    return f"brief_{digest[:12]}"
 
 
 def synthesis_cache_key(*, document_hash: str, merged: MergedSectionAnalysis, model_id: str) -> str:
@@ -167,6 +177,7 @@ def _validate_payload(
     *,
     document: ExtractedDocument,
     registry: list[AllowedCitation],
+    document_hash: str,
 ) -> Briefing:
     try:
         data = parse_json_object(payload)
@@ -174,7 +185,7 @@ def _validate_payload(
         raise SynthesisError("JSON parsing", _sanitize_text(f"{type(exc).__name__}: {exc}")) from exc
 
     try:
-        adapted = resolve_citations_from_registry(data, registry)
+        adapted = resolve_citations_from_registry(data, registry, document_hash=document_hash)
     except SynthesisError:
         raise
     except Exception as exc:
@@ -193,8 +204,15 @@ def _validate_payload(
         raise SynthesisError(stage, message) from exc
 
 
-def resolve_citations_from_registry(payload: dict[str, Any], registry: list[AllowedCitation]) -> dict[str, Any]:
+def resolve_citations_from_registry(
+    payload: dict[str, Any],
+    registry: list[AllowedCitation],
+    *,
+    document_hash: str,
+) -> dict[str, Any]:
     candidate = copy.deepcopy(payload)
+    _reject_provider_controlled_root_fields(candidate)
+    candidate["briefing_id"] = deterministic_briefing_id(document_hash)
     registry_by_id = {item.id: item for item in registry}
     allowed_ids = set(registry_by_id)
     _reject_resource_like_actors(candidate)
@@ -240,6 +258,7 @@ def _messages(
         {"citation_id": item.id, "page": item.page, "quote": item.quote}
         for item in registry
     ]
+    provider_schema = _provider_response_schema(schema)
     return [
         {
             "role": "system",
@@ -254,8 +273,16 @@ def _messages(
             "role": "user",
             "content": json.dumps(
                 {
-                    "strict_final_schema": schema,
+                    "provider_response_schema": provider_schema,
+                    "canonical_final_schema": {
+                        "note": "The application adds briefing_id before canonical validation.",
+                        "briefing_id_pattern": "^brief_[a-z0-9]{12}$",
+                    },
                     "provider_response_contract": {
+                        "briefing_id": (
+                            "Do not include briefing_id. It is application-owned and derived "
+                            "deterministically from document provenance."
+                        ),
                         "evidence": (
                             "Return evidence as ID-only objects such as {'id': 'ev_001'}; "
                             "the application deterministically resolves page, quote, filename, and offsets."
@@ -333,6 +360,17 @@ def _remap_profile_citations(profile: dict[str, Any], citation_id_map: dict[str,
         if citation_id in citation_id_map
     ]
     return profile
+
+
+def _provider_response_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    provider_schema = copy.deepcopy(schema)
+    required = provider_schema.get("required")
+    if isinstance(required, list):
+        provider_schema["required"] = [field for field in required if field != "briefing_id"]
+    properties = provider_schema.get("properties")
+    if isinstance(properties, dict):
+        properties.pop("briefing_id", None)
+    return provider_schema
 
 
 def _collect_citation_ids(candidate: dict[str, Any]) -> set[str]:
@@ -435,6 +473,15 @@ def _reject_provider_controlled_evidence_fields(candidate: dict[str, Any]) -> No
                 "semantic/citation validation",
                 f"{label} included provider-controlled evidence fields: {', '.join(blocked)}",
             )
+
+
+def _reject_provider_controlled_root_fields(candidate: dict[str, Any]) -> None:
+    blocked = [field for field in ("briefing_id",) if field in candidate]
+    if blocked:
+        raise SynthesisError(
+            "semantic/citation validation",
+            "provider-controlled root fields: " + ", ".join(blocked),
+        )
 
 
 def _reject_resource_like_actors(candidate: dict[str, Any]) -> None:

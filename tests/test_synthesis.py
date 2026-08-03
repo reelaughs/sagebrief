@@ -13,6 +13,7 @@ from sagebrief.synthesis import (
     MAX_RESOLVED_EVIDENCE_ITEMS,
     SynthesisError,
     build_allowed_citation_registry,
+    deterministic_briefing_id,
     resolve_citations_from_registry,
     synthesize_briefing_with_kimi,
     synthesis_cache_key,
@@ -30,12 +31,29 @@ def test_allowed_citation_registry_assigns_final_safe_ids(fixtures_dir):
     assert registry[0].quote == merged.citations[0].quote
 
 
+def test_deterministic_briefing_id_matches_canonical_pattern():
+    value = deterministic_briefing_id("doc-hash")
+
+    assert value.startswith("brief_")
+    assert len(value) == len("brief_") + 12
+    assert value == value.lower()
+
+
+def test_deterministic_briefing_id_is_stable_for_same_inputs():
+    assert deterministic_briefing_id("doc-hash") == deterministic_briefing_id("doc-hash")
+
+
+def test_deterministic_briefing_id_changes_with_document_hash():
+    assert deterministic_briefing_id("doc-a") != deterministic_briefing_id("doc-b")
+
+
 def test_synthesis_resolves_evidence_from_registry(fixtures_dir):
     payload = _provider_payload(fixtures_dir)
     registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
 
-    resolved = resolve_citations_from_registry(payload, registry)
+    resolved = resolve_citations_from_registry(payload, registry, document_hash="doc-hash")
 
+    assert resolved["briefing_id"] == deterministic_briefing_id("doc-hash")
     assert resolved["evidence"][0]["id"] == "ev_001"
     assert resolved["evidence"][0]["quote"] == registry[0].quote
     assert resolved["evidence"][0]["section"] == "Validated source excerpt"
@@ -47,7 +65,7 @@ def test_synthesis_rejects_unknown_citation_id(fixtures_dir):
     registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
 
     with pytest.raises(SynthesisError, match="unknown citation IDs"):
-        resolve_citations_from_registry(payload, registry)
+        resolve_citations_from_registry(payload, registry, document_hash="doc-hash")
 
 
 def test_synthesis_rejects_provider_written_quote_or_page(fixtures_dir):
@@ -57,7 +75,16 @@ def test_synthesis_rejects_provider_written_quote_or_page(fixtures_dir):
     payload["evidence"][0]["page"] = registry[0].page
 
     with pytest.raises(SynthesisError, match="provider-controlled evidence fields"):
-        resolve_citations_from_registry(payload, registry)
+        resolve_citations_from_registry(payload, registry, document_hash="doc-hash")
+
+
+def test_synthesis_rejects_provider_written_briefing_id(fixtures_dir):
+    payload = _provider_payload(fixtures_dir)
+    payload["briefing_id"] = "brief_provider01"
+    registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
+
+    with pytest.raises(SynthesisError, match="provider-controlled root fields"):
+        resolve_citations_from_registry(payload, registry, document_hash="doc-hash")
 
 
 def test_repeated_citation_references_resolve_to_unique_evidence(fixtures_dir):
@@ -68,7 +95,7 @@ def test_repeated_citation_references_resolve_to_unique_evidence(fixtures_dir):
     payload["discussion_questions"][0]["citation_ids"] = ["ev_003"]
     registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
 
-    resolved = resolve_citations_from_registry(payload, registry)
+    resolved = resolve_citations_from_registry(payload, registry, document_hash="doc-hash")
 
     assert [item["id"] for item in resolved["evidence"]] == ["ev_001", "ev_002", "ev_003"]
 
@@ -79,7 +106,7 @@ def test_resolved_evidence_uses_first_reference_order(fixtures_dir):
     payload["mechanism"]["citation_ids"] = ["ev_002", "ev_003"]
     registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
 
-    resolved = resolve_citations_from_registry(payload, registry)
+    resolved = resolve_citations_from_registry(payload, registry, document_hash="doc-hash")
 
     assert [item["id"] for item in resolved["evidence"][:3]] == ["ev_003", "ev_001", "ev_002"]
 
@@ -89,7 +116,7 @@ def test_exactly_forty_unique_citations_pass(fixtures_dir):
     registry = _large_registry(fixtures_dir, MAX_RESOLVED_EVIDENCE_ITEMS)
     _assign_unique_citations(payload, MAX_RESOLVED_EVIDENCE_ITEMS)
 
-    resolved = resolve_citations_from_registry(payload, registry)
+    resolved = resolve_citations_from_registry(payload, registry, document_hash="doc-hash")
 
     assert len(resolved["evidence"]) == MAX_RESOLVED_EVIDENCE_ITEMS
     assert resolved["evidence"][-1]["id"] == "ev_040"
@@ -101,7 +128,7 @@ def test_forty_one_unique_citations_are_rejected_without_truncation(fixtures_dir
     _assign_unique_citations(payload, MAX_RESOLVED_EVIDENCE_ITEMS + 1)
 
     with pytest.raises(SynthesisError) as exc_info:
-        resolve_citations_from_registry(payload, registry)
+        resolve_citations_from_registry(payload, registry, document_hash="doc-hash")
 
     message = exc_info.value.sanitized_message
     assert "too_many_unique_citation_ids" in message
@@ -134,6 +161,9 @@ def test_synthesize_briefing_with_kimi_validates_one_call(fixtures_dir):
     prompt = calls[0]["messages"][1]["content"]
     assert "allowed_citation_registry" in prompt
     assert "document_wide_unique_citation_limit" in prompt
+    assert "Do not include briefing_id" in prompt
+    assert "strict_final_schema" not in prompt
+    assert "provider_response_schema" in prompt
     assert str(MAX_RESOLVED_EVIDENCE_ITEMS) in prompt
     assert "page_text" not in prompt
     assert "cit_0001" not in prompt
@@ -168,7 +198,7 @@ def test_synthesis_rejects_uncited_required_content(fixtures_dir):
     registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
 
     with pytest.raises(SynthesisError):
-        resolve_citations_from_registry(payload, registry)
+        resolve_citations_from_registry(payload, registry, document_hash="doc-hash")
 
 
 def test_synthesis_rejects_schema_invalid_output_without_completion(fixtures_dir):
@@ -265,6 +295,7 @@ def _fixture_payload(fixtures_dir):
 
 def _provider_payload(fixtures_dir):
     payload = _fixture_payload(fixtures_dir)
+    payload.pop("briefing_id", None)
     payload["evidence"] = [{"id": item["id"]} for item in payload["evidence"]]
     return payload
 
