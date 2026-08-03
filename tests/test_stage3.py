@@ -26,6 +26,7 @@ from sagebrief.integrations.doubleword import (
     response_schema_status,
     should_retry_suspicious_abstention,
     validate_request_chunk_context,
+    with_user_retry_count,
 )
 from sagebrief.merge import merge_section_extracts
 from sagebrief.models import PageText, SectionExtract, TextChunk
@@ -1807,13 +1808,189 @@ def test_stage4_generate_click_runs_once_and_rerender_uses_cache(monkeypatch, fi
     assert session_state["synthesis_prompt_tokens"] == 111
     assert session_state["synthesis_completion_tokens"] == 222
     assert session_state["synthesis_total_tokens"] == 333
+    assert session_state["synthesis_initial_kimi_calls"] == 1
+    assert session_state["synthesis_automatic_kimi_retries"] == 0
+    assert session_state["synthesis_validation_repairs"] == 0
     assert session_state["analysis_status"] == "ready_for_synthesis"
+    assert not any("validation repair" in item for item in fake_st.captions)
 
     fake_st.clicked_labels = set()
     app._render_synthesis_controls(extraction.document, _settings())
 
     assert calls == 1
     assert any("Briefing generated from validated section analysis." in item for item in fake_st.captions)
+
+
+def test_stage4_stage3_retry_metadata_does_not_affect_synthesis_label(monkeypatch, fixtures_dir):
+    import app
+
+    fake_st = FakeStreamlit()
+    monkeypatch.setattr(app, "st", fake_st)
+
+    extraction, analysis_result, briefing = _ready_stage4_state(fixtures_dir)
+    retried_result = with_user_retry_count(analysis_result.map_results[0], 1)
+    analysis_result = AnalysisPipelineResult(
+        cache_key=analysis_result.cache_key,
+        map_results=[retried_result, *analysis_result.map_results[1:]],
+        merged=analysis_result.merged,
+        required_chunk_count=analysis_result.required_chunk_count,
+    )
+    app.store_extraction_state(fake_st.session_state, extraction)
+    store_analysis_state(fake_st.session_state, analysis_result)
+    fake_st.session_state["analysis_state_version"] = app.ANALYSIS_STATE_VERSION
+    app._ensure_session_defaults()
+    calls = 0
+
+    def successful_synthesis(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return SynthesisResult(briefing=briefing, cache_key="stage4-cache")
+
+    monkeypatch.setattr(app, "synthesize_briefing_with_kimi", successful_synthesis)
+    monkeypatch.setattr(app, "synthesis_cache_key", lambda **_kwargs: "stage4-cache")
+
+    fake_st.clicked_labels = {"Generate briefing"}
+    app._render_synthesis_controls(extraction.document, _settings())
+
+    assert calls == 1
+    assert fake_st.session_state["synthesis_status"] == "passed"
+    assert fake_st.session_state["synthesis_validation_repairs"] == 0
+    assert not any("validation repair" in item for item in fake_st.captions)
+
+
+def test_stage4_impossible_repair_metadata_is_rejected(monkeypatch, fixtures_dir):
+    import app
+
+    fake_st = FakeStreamlit()
+    monkeypatch.setattr(app, "st", fake_st)
+
+    extraction, analysis_result, briefing = _ready_stage4_state(fixtures_dir)
+    app.store_extraction_state(fake_st.session_state, extraction)
+    store_analysis_state(fake_st.session_state, analysis_result)
+    fake_st.session_state["analysis_state_version"] = app.ANALYSIS_STATE_VERSION
+    app._ensure_session_defaults()
+
+    def impossible_synthesis(**_kwargs):
+        return SynthesisResult(
+            briefing=briefing,
+            cache_key="stage4-cache",
+            repair_used=True,
+            validation_repairs=1,
+        )
+
+    monkeypatch.setattr(app, "synthesize_briefing_with_kimi", impossible_synthesis)
+    monkeypatch.setattr(app, "synthesis_cache_key", lambda **_kwargs: "stage4-cache")
+
+    fake_st.clicked_labels = {"Generate briefing"}
+    app._render_synthesis_controls(extraction.document, _settings())
+
+    assert fake_st.session_state["synthesis_status"] == "failed"
+    assert fake_st.session_state["briefing"] is None
+    assert "internal-state error" in fake_st.session_state["synthesis_error"]
+    assert not any("Briefing generated after" in item for item in fake_st.captions)
+
+
+def test_stage4_legacy_synthesis_state_is_invalidated(monkeypatch, fixtures_dir):
+    import app
+
+    fake_st = FakeStreamlit()
+    monkeypatch.setattr(app, "st", fake_st)
+
+    extraction, analysis_result, briefing = _ready_stage4_state(fixtures_dir)
+    app.store_extraction_state(fake_st.session_state, extraction)
+    store_analysis_state(fake_st.session_state, analysis_result)
+    fake_st.session_state["analysis_state_version"] = app.ANALYSIS_STATE_VERSION
+    fake_st.session_state["briefing"] = briefing
+    fake_st.session_state["briefing_result"] = briefing
+    fake_st.session_state["synthesis_cache_key"] = "old-cache"
+    fake_st.session_state["synthesis_state_version"] = "legacy"
+    fake_st.session_state["synthesis_validation_repairs"] = 1
+
+    app._ensure_session_defaults()
+
+    assert fake_st.session_state["briefing"] is None
+    assert fake_st.session_state["briefing_result"] is None
+    assert fake_st.session_state["synthesis_status"] == "failed"
+    assert "stale or incompatible synthesis state" in fake_st.session_state["synthesis_error"]
+
+
+def test_stage4_build_fingerprint_mismatch_invalidates_stale_synthesis(monkeypatch, fixtures_dir):
+    import app
+
+    fake_st = FakeStreamlit()
+    monkeypatch.setattr(app, "st", fake_st)
+
+    extraction, analysis_result, briefing = _ready_stage4_state(fixtures_dir)
+    app.store_extraction_state(fake_st.session_state, extraction)
+    store_analysis_state(fake_st.session_state, analysis_result)
+    fake_st.session_state["analysis_state_version"] = app.ANALYSIS_STATE_VERSION
+    fake_st.session_state["briefing"] = briefing
+    fake_st.session_state["briefing_result"] = briefing
+    fake_st.session_state["synthesis_cache_key"] = "stage4-cache"
+    fake_st.session_state["synthesis_state_version"] = app.SYNTHESIS_STATE_VERSION
+    fake_st.session_state["synthesis_contract_version"] = app.SYNTHESIS_CONTRACT_VERSION
+    fake_st.session_state["synthesis_build_fingerprint"] = "old-fingerprint"
+    fake_st.session_state["synthesis_validation_repairs"] = 0
+    fake_st.session_state["synthesis_automatic_kimi_retries"] = 0
+
+    app._ensure_session_defaults()
+
+    assert fake_st.session_state["briefing"] is None
+    assert fake_st.session_state["synthesis_status"] == "failed"
+
+
+def test_runtime_provenance_points_to_active_files(monkeypatch):
+    import app
+
+    fake_st = FakeStreamlit()
+    monkeypatch.setattr(app, "st", fake_st)
+
+    provenance = app._runtime_provenance()
+
+    assert provenance["app_path"].endswith("app.py")
+    assert provenance["synthesis_path"].endswith("synthesis.py")
+    assert provenance["aiand_path"].endswith("aiand.py")
+    assert len(provenance["app_sha256"]) == 64
+    assert len(provenance["synthesis_sha256"]) == 64
+    assert len(provenance["aiand_sha256"]) == 64
+
+
+def _ready_stage4_state(fixtures_dir):
+    extraction = extract_upload_to_pipeline((fixtures_dir / "minimal.pdf").read_bytes(), filename="minimal.pdf")
+    extract_one = SectionExtract.model_validate(_valid_payload(chunk_id="chunk_001"))
+    extract_two = SectionExtract.model_validate(_valid_payload(chunk_id="chunk_002"))
+    merged = merge_section_extracts(
+        [extract_one, extract_two],
+        prompt_version="v1",
+        model="doubleword-model",
+        document_hash=extraction.document_hash,
+    )
+    analysis_result = AnalysisPipelineResult(
+        cache_key="analysis-cache",
+        map_results=[
+            ExtractionJobResult(
+                chunk_id="chunk_001",
+                extract=extract_one,
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            ),
+            ExtractionJobResult(
+                chunk_id="chunk_002",
+                extract=extract_two,
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            ),
+        ],
+        merged=merged,
+        required_chunk_count=2,
+    )
+    briefing = validate_briefing_payload(
+        load_json(fixtures_dir / "valid_briefing.json"),
+        pages=extraction.document.pages,
+        filename=extraction.document.filename,
+        page_count=extraction.document.page_count,
+    )
+    return extraction, analysis_result, briefing
 
 
 class FakeOpenAIClient:

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import hashlib
+import inspect
+import os
 from pathlib import Path
 
 import streamlit as st
@@ -15,6 +18,7 @@ if str(SRC) not in sys.path:
 load_dotenv(ROOT / ".env", override=False)
 
 from sagebrief.config import Settings
+import sagebrief.integrations.aiand as aiand_module
 from sagebrief.integrations.doubleword import (
     SECTION_EXTRACT_PROMPT_VERSION,
     sanitize_provider_error,
@@ -32,10 +36,12 @@ from sagebrief.pipeline import (
     store_extraction_state,
 )
 from sagebrief.synthesis import (
+    SYNTHESIS_CONTRACT_VERSION,
     sanitize_synthesis_error,
     synthesize_briefing_with_kimi,
     synthesis_cache_key,
 )
+import sagebrief.synthesis as synthesis_module
 from sagebrief.ui.render import render_briefing
 from sagebrief.validation import BriefingValidationError, schema_path
 
@@ -43,6 +49,7 @@ from sagebrief.validation import BriefingValidationError, schema_path
 FIXTURE_PATH = ROOT / "tests" / "fixtures" / "valid_briefing.json"
 MINIMAL_PDF_PATH = ROOT / "tests" / "fixtures" / "minimal.pdf"
 ANALYSIS_STATE_VERSION = "stage3_transport_runtime_fix_v1"
+SYNTHESIS_STATE_VERSION = "stage4_single_kimi_call_v1"
 APP_SECTION_EXTRACTION_AUTOMATIC_RETRIES = 0
 
 
@@ -66,6 +73,7 @@ def main() -> None:
     elif show_fixture:
         _render_fixture()
     else:
+        _render_development_build_info()
         st.info("Upload a selectable-text PDF, then choose Validate and extract.")
 
 
@@ -172,6 +180,7 @@ def _render_sidebar():
             with st.spinner("Validating and extracting selectable text..."):
                 result = extract_upload_to_pipeline(uploaded.getvalue(), filename=uploaded.name)
             store_extraction_state(st.session_state, result)
+            _clear_synthesis_metadata()
             st.session_state["uploaded_file_key"] = _upload_key(uploaded)
             st.success("Extraction complete.")
         except PDFValidationError as exc:
@@ -257,6 +266,7 @@ def _run_analysis(extracted_document, document_chunks: list, settings: Settings,
             progress_callback=update_progress,
         )
         store_analysis_state(st.session_state, result)
+        _clear_synthesis_metadata()
         st.session_state["analysis_state_version"] = ANALYSIS_STATE_VERSION
         progress.empty()
         _render_analysis_summary()
@@ -303,11 +313,9 @@ def _run_synthesis(extracted_document, merged, document_hash: str, settings: Set
                 schema_path=schema_path(),
             )
         _store_synthesis_metadata(result)
+        _assert_valid_synthesis_accounting()
         store_briefing_state(st.session_state, result.briefing, cache_key=result.cache_key)
-        if result.repair_used:
-            st.warning("Briefing generated after one validation repair.")
-        else:
-            st.success("Briefing generated.")
+        st.success("Briefing generated.")
     except Exception as exc:
         _store_synthesis_error_metadata(exc)
         st.session_state["briefing"] = None
@@ -577,7 +585,14 @@ def _ensure_session_defaults() -> None:
     st.session_state.setdefault("synthesis_prompt_tokens", None)
     st.session_state.setdefault("synthesis_completion_tokens", None)
     st.session_state.setdefault("synthesis_total_tokens", None)
+    st.session_state.setdefault("synthesis_state_version", None)
+    st.session_state.setdefault("synthesis_contract_version", None)
+    st.session_state.setdefault("synthesis_build_fingerprint", None)
+    st.session_state.setdefault("synthesis_initial_kimi_calls", 0)
+    st.session_state.setdefault("synthesis_automatic_kimi_retries", 0)
+    st.session_state.setdefault("synthesis_validation_repairs", 0)
     _clear_incompatible_analysis_state()
+    _clear_incompatible_synthesis_state()
     st.session_state.setdefault("analysis_state_version", ANALYSIS_STATE_VERSION)
 
 
@@ -675,8 +690,12 @@ def _render_development_build_info() -> None:
     with st.expander("Development build info", expanded=False):
         st.caption(f"build: {_build_identifier()}")
         st.caption(f"analysis state version: {ANALYSIS_STATE_VERSION}")
+        st.caption(f"synthesis state version: {SYNTHESIS_STATE_VERSION}")
         st.caption(f"analysis status: {st.session_state.get('analysis_status') or 'not run'}")
         st.caption(f"synthesis status: {st.session_state.get('synthesis_status') or 'not run'}")
+        st.caption(f"initial Kimi calls: {st.session_state.get('synthesis_initial_kimi_calls') or 0}")
+        st.caption(f"automatic Kimi retries: {st.session_state.get('synthesis_automatic_kimi_retries') or 0}")
+        st.caption(f"validation repairs: {st.session_state.get('synthesis_validation_repairs') or 0}")
         if st.session_state.get("synthesis_finish_reason") is not None:
             st.caption(f"synthesis finish reason: {st.session_state.get('synthesis_finish_reason')}")
         usage = {
@@ -691,9 +710,25 @@ def _render_development_build_info() -> None:
                 f"completion={usage['completion_tokens'] or 'unknown'}, "
                 f"total={usage['total_tokens'] or 'unknown'}"
             )
+        provenance = _runtime_provenance()
+        st.caption(f"runtime pid: {provenance['pid']}")
+        st.caption(f"runtime executable: {provenance['executable']}")
+        st.caption(f"runtime cwd: {provenance['cwd']}")
+        st.caption(f"app.py path: {provenance['app_path']}")
+        st.caption(f"app.py sha256: {provenance['app_sha256']}")
+        st.caption(f"synthesis.py path: {provenance['synthesis_path']}")
+        st.caption(f"synthesis.py sha256: {provenance['synthesis_sha256']}")
+        st.caption(f"aiand.py path: {provenance['aiand_path']}")
+        st.caption(f"aiand.py sha256: {provenance['aiand_sha256']}")
 
 
 def _store_synthesis_metadata(result) -> None:
+    st.session_state["synthesis_state_version"] = SYNTHESIS_STATE_VERSION
+    st.session_state["synthesis_contract_version"] = getattr(result, "synthesis_contract_version", None)
+    st.session_state["synthesis_build_fingerprint"] = _runtime_fingerprint()
+    st.session_state["synthesis_initial_kimi_calls"] = getattr(result, "initial_kimi_calls", 1)
+    st.session_state["synthesis_automatic_kimi_retries"] = getattr(result, "automatic_kimi_retries", 0)
+    st.session_state["synthesis_validation_repairs"] = getattr(result, "validation_repairs", 0)
     st.session_state["synthesis_finish_reason"] = getattr(result, "finish_reason", None)
     st.session_state["synthesis_prompt_tokens"] = getattr(result, "prompt_tokens", None)
     st.session_state["synthesis_completion_tokens"] = getattr(result, "completion_tokens", None)
@@ -701,6 +736,9 @@ def _store_synthesis_metadata(result) -> None:
 
 
 def _store_synthesis_error_metadata(exc: Exception) -> None:
+    st.session_state["synthesis_state_version"] = SYNTHESIS_STATE_VERSION
+    st.session_state["synthesis_contract_version"] = SYNTHESIS_CONTRACT_VERSION
+    st.session_state["synthesis_build_fingerprint"] = _runtime_fingerprint()
     st.session_state["synthesis_finish_reason"] = getattr(exc, "finish_reason", None)
     st.session_state["synthesis_prompt_tokens"] = getattr(exc, "prompt_tokens", None)
     st.session_state["synthesis_completion_tokens"] = getattr(exc, "completion_tokens", None)
@@ -708,10 +746,85 @@ def _store_synthesis_error_metadata(exc: Exception) -> None:
 
 
 def _clear_synthesis_metadata() -> None:
+    st.session_state["synthesis_state_version"] = None
+    st.session_state["synthesis_contract_version"] = None
+    st.session_state["synthesis_build_fingerprint"] = None
+    st.session_state["synthesis_initial_kimi_calls"] = 0
+    st.session_state["synthesis_automatic_kimi_retries"] = 0
+    st.session_state["synthesis_validation_repairs"] = 0
     st.session_state["synthesis_finish_reason"] = None
     st.session_state["synthesis_prompt_tokens"] = None
     st.session_state["synthesis_completion_tokens"] = None
     st.session_state["synthesis_total_tokens"] = None
+
+
+def _assert_valid_synthesis_accounting() -> None:
+    if st.session_state.get("synthesis_contract_version") != SYNTHESIS_CONTRACT_VERSION:
+        raise RuntimeError("internal-state error: synthesis contract mismatch")
+    if st.session_state.get("synthesis_initial_kimi_calls") != 1:
+        raise RuntimeError("internal-state error: invalid Kimi initial-call count")
+    if st.session_state.get("synthesis_automatic_kimi_retries") != 0:
+        raise RuntimeError("internal-state error: unexpected Kimi retry count")
+    if st.session_state.get("synthesis_validation_repairs") != 0:
+        raise RuntimeError("internal-state error: unexpected synthesis validation repair count")
+
+
+def _clear_incompatible_synthesis_state() -> None:
+    has_briefing = st.session_state.get("briefing") is not None or st.session_state.get("briefing_result") is not None
+    has_synthesis = has_briefing or st.session_state.get("synthesis_cache_key") is not None
+    if not has_synthesis:
+        return
+    current_fingerprint = _runtime_fingerprint()
+    if (
+        st.session_state.get("synthesis_state_version") != SYNTHESIS_STATE_VERSION
+        or st.session_state.get("synthesis_contract_version") != SYNTHESIS_CONTRACT_VERSION
+        or st.session_state.get("synthesis_build_fingerprint") != current_fingerprint
+        or st.session_state.get("synthesis_validation_repairs", 0) != 0
+        or st.session_state.get("synthesis_automatic_kimi_retries", 0) != 0
+    ):
+        st.session_state["briefing"] = None
+        st.session_state["briefing_result"] = None
+        st.session_state["synthesis_status"] = "failed"
+        st.session_state["synthesis_error"] = "internal-state error: stale or incompatible synthesis state was cleared"
+        st.session_state["synthesis_cache_key"] = None
+        _clear_synthesis_metadata()
+
+
+def _runtime_provenance() -> dict[str, str]:
+    app_path = Path(__file__).resolve()
+    synthesis_path = Path(inspect.getsourcefile(synthesis_module) or synthesis_module.__file__).resolve()
+    aiand_path = Path(inspect.getsourcefile(aiand_module) or aiand_module.__file__).resolve()
+    return {
+        "pid": str(os.getpid()),
+        "executable": sys.executable,
+        "cwd": str(Path.cwd()),
+        "app_path": str(app_path),
+        "app_sha256": _file_sha256(app_path),
+        "synthesis_path": str(synthesis_path),
+        "synthesis_sha256": _file_sha256(synthesis_path),
+        "aiand_path": str(aiand_path),
+        "aiand_sha256": _file_sha256(aiand_path),
+    }
+
+
+def _runtime_fingerprint() -> str:
+    provenance = _runtime_provenance()
+    payload = "|".join(
+        [
+            SYNTHESIS_CONTRACT_VERSION,
+            provenance["app_sha256"],
+            provenance["synthesis_sha256"],
+            provenance["aiand_sha256"],
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except Exception:
+        return "unavailable"
 
 
 def _build_identifier() -> str:

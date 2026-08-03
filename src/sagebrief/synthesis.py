@@ -16,6 +16,7 @@ from .validation import validate_briefing_payload
 SYNTHESIS_PROMPT_VERSION = "stablecoin_synthesis_registry_v1"
 SCHEMA_VERSION = "1.0.0"
 MAX_RESOLVED_EVIDENCE_ITEMS = 40
+SYNTHESIS_CONTRACT_VERSION = "stage4_kimi_single_call_v1"
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,10 @@ class SynthesisResult:
     briefing: Briefing
     cache_key: str
     repair_used: bool = False
+    initial_kimi_calls: int = 1
+    automatic_kimi_retries: int = 0
+    validation_repairs: int = 0
+    synthesis_contract_version: str = SYNTHESIS_CONTRACT_VERSION
     finish_reason: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
@@ -83,6 +88,10 @@ def synthesize_briefing_with_kimi(
         briefing=briefing,
         cache_key=cache_key,
         repair_used=False,
+        initial_kimi_calls=1,
+        automatic_kimi_retries=0,
+        validation_repairs=0,
+        synthesis_contract_version=SYNTHESIS_CONTRACT_VERSION,
         finish_reason=completion_result.finish_reason,
         prompt_tokens=completion_result.prompt_tokens,
         completion_tokens=completion_result.completion_tokens,
