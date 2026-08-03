@@ -20,6 +20,9 @@ class ModelUnavailableError(ValueError):
 class KimiCompletion:
     content: str
     finish_reason: str | None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
 
 
 def list_aiand_models(settings: Settings) -> list[str]:
@@ -91,7 +94,14 @@ def kimi_json_completion(
         kwargs["response_format"] = response_format
     response = client.chat.completions.create(**kwargs)
     choice = response.choices[0]
-    return KimiCompletion(content=choice.message.content or "", finish_reason=choice.finish_reason)
+    usage = getattr(response, "usage", None)
+    return KimiCompletion(
+        content=choice.message.content or "",
+        finish_reason=choice.finish_reason,
+        prompt_tokens=getattr(usage, "prompt_tokens", None) if usage is not None else None,
+        completion_tokens=getattr(usage, "completion_tokens", None) if usage is not None else None,
+        total_tokens=getattr(usage, "total_tokens", None) if usage is not None else None,
+    )
 
 
 def parse_json_object(payload: str) -> dict:

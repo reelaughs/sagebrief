@@ -15,6 +15,7 @@ from .validation import validate_briefing_payload
 
 SYNTHESIS_PROMPT_VERSION = "stablecoin_synthesis_registry_v1"
 SCHEMA_VERSION = "1.0.0"
+MAX_RESOLVED_EVIDENCE_ITEMS = 40
 
 
 @dataclass(frozen=True)
@@ -30,13 +31,30 @@ class SynthesisResult:
     briefing: Briefing
     cache_key: str
     repair_used: bool = False
+    finish_reason: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
 
 
 class SynthesisError(RuntimeError):
-    def __init__(self, stage: str, message: str):
+    def __init__(
+        self,
+        stage: str,
+        message: str,
+        *,
+        finish_reason: str | None = None,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        total_tokens: int | None = None,
+    ):
         super().__init__(message)
         self.stage = stage
         self.sanitized_message = message
+        self.finish_reason = finish_reason
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+        self.total_tokens = total_tokens
 
 
 def synthesize_briefing_with_kimi(
@@ -56,36 +74,20 @@ def synthesize_briefing_with_kimi(
     )
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     messages = _messages(document=document, merged=merged, registry=registry, schema=schema)
-    first_payload = _call_kimi(settings, completion, messages)
+    completion_result = _call_kimi(settings, completion, messages)
     try:
-        briefing = _validate_payload(first_payload, document=document, registry=registry)
-        return SynthesisResult(briefing=briefing, cache_key=cache_key, repair_used=False)
-    except SynthesisError as first_error:
-        repair_messages = [
-            *messages,
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "task": "Return one corrected JSON object only.",
-                        "constraints": [
-                            "Use the same allowed citation IDs.",
-                            "Do not invent or alter quotations.",
-                            "Do not add outside knowledge.",
-                            "Correct only the field-path validation issues.",
-                        ],
-                        "validation_errors": first_error.sanitized_message,
-                        "invalid_json": first_payload,
-                        "strict_schema": schema,
-                        "allowed_citation_ids": [item.id for item in registry],
-                    },
-                    ensure_ascii=False,
-                ),
-            },
-        ]
-        repaired_payload = _call_kimi(settings, completion, repair_messages)
-        briefing = _validate_payload(repaired_payload, document=document, registry=registry)
-        return SynthesisResult(briefing=briefing, cache_key=cache_key, repair_used=True)
+        briefing = _validate_payload(completion_result.content, document=document, registry=registry)
+    except SynthesisError as exc:
+        raise _with_completion_metadata(exc, completion_result) from exc
+    return SynthesisResult(
+        briefing=briefing,
+        cache_key=cache_key,
+        repair_used=False,
+        finish_reason=completion_result.finish_reason,
+        prompt_tokens=completion_result.prompt_tokens,
+        completion_tokens=completion_result.completion_tokens,
+        total_tokens=completion_result.total_tokens,
+    )
 
 
 def build_allowed_citation_registry(citations: Iterable[CitationRecord]) -> list[AllowedCitation]:
@@ -124,11 +126,22 @@ def sanitize_synthesis_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {_sanitize_text(str(exc))}"
 
 
+def _with_completion_metadata(exc: SynthesisError, completion: KimiCompletion) -> SynthesisError:
+    return SynthesisError(
+        exc.stage,
+        exc.sanitized_message,
+        finish_reason=completion.finish_reason,
+        prompt_tokens=completion.prompt_tokens,
+        completion_tokens=completion.completion_tokens,
+        total_tokens=completion.total_tokens,
+    )
+
+
 def _call_kimi(
     settings: Settings,
     completion: Callable[..., KimiCompletion],
     messages: list[dict[str, str]],
-) -> str:
+) -> KimiCompletion:
     try:
         result = completion(settings, messages=messages, response_format={"type": "json_object"})
     except Exception as exc:
@@ -137,7 +150,7 @@ def _call_kimi(
         raise SynthesisError("empty/truncated completion", "completion ended because the token cap was reached")
     if not result.content.strip():
         raise SynthesisError("empty/truncated completion", "completion did not contain visible JSON content")
-    return result.content
+    return result
 
 
 def _validate_payload(
@@ -176,13 +189,25 @@ def resolve_citations_from_registry(payload: dict[str, Any], registry: list[Allo
     registry_by_id = {item.id: item for item in registry}
     allowed_ids = set(registry_by_id)
     _reject_resource_like_actors(candidate)
-    _reject_modified_evidence(candidate, registry_by_id)
-    used_ids = _collect_citation_ids(candidate)
-    unknown = sorted(used_ids - allowed_ids)
+    _reject_provider_controlled_evidence_fields(candidate)
+    _reject_uncited_required_items(candidate)
+    citation_references = list(_iter_citation_references(candidate))
+    used_ids = _unique_in_first_use_order(citation_id for _, citation_id in citation_references)
+    used_id_set = set(used_ids)
+    unknown = sorted(used_id_set - allowed_ids)
     if unknown:
         raise SynthesisError("semantic/citation validation", "unknown citation IDs: " + ", ".join(unknown[:12]))
     if len(used_ids) < 3:
         raise SynthesisError("semantic/citation validation", "at least three unique source citations are required")
+    if len(used_ids) > MAX_RESOLVED_EVIDENCE_ITEMS:
+        raise SynthesisError(
+            "semantic/citation validation",
+            (
+                "too_many_unique_citation_ids: "
+                f"field_path=evidence unique_citation_ids={len(used_ids)} "
+                f"limit={MAX_RESOLVED_EVIDENCE_ITEMS} total_citation_references={len(citation_references)}"
+            ),
+        )
     candidate["evidence"] = [
         {
             "id": citation_id,
@@ -190,7 +215,7 @@ def resolve_citations_from_registry(payload: dict[str, Any], registry: list[Allo
             "section": "Validated source excerpt",
             "quote": registry_by_id[citation_id].quote,
         }
-        for citation_id in sorted(used_ids)
+        for citation_id in used_ids
     ]
     return candidate
 
@@ -221,12 +246,23 @@ def _messages(
             "content": json.dumps(
                 {
                     "strict_final_schema": schema,
+                    "provider_response_contract": {
+                        "evidence": (
+                            "Return evidence as ID-only objects such as {'id': 'ev_001'}; "
+                            "the application deterministically resolves page, quote, filename, and offsets."
+                        ),
+                        "document_wide_unique_citation_limit": MAX_RESOLVED_EVIDENCE_ITEMS,
+                    },
                     "synthesis_protocol": {
                         "specialization": "stablecoin_system",
                         "discussion_question_count": 5,
                         "evidence_policy": (
                             "Reference only allowed citation IDs. The application resolves evidence "
-                            "quotes and page numbers from the registry after synthesis."
+                            "quotes and page numbers from the registry after synthesis. Do not include "
+                            "page, quote, filename, or offset fields in your evidence output. Use at most "
+                            f"{MAX_RESOLVED_EVIDENCE_ITEMS} unique citation IDs across the complete briefing. "
+                            "Reuse the same evidence IDs across related statements instead of selecting new "
+                            "IDs for every sentence."
                         ),
                     },
                     "document": {
@@ -292,8 +328,15 @@ def _remap_profile_citations(profile: dict[str, Any], citation_id_map: dict[str,
 
 def _collect_citation_ids(candidate: dict[str, Any]) -> set[str]:
     ids: set[str] = set()
-    ids.update(_list_citation_ids(candidate.get("overview", {})))
-    ids.update(_list_citation_ids(candidate.get("mechanism", {})))
+    ids.update(citation_id for _, citation_id in _iter_citation_references(candidate))
+    return ids
+
+
+def _iter_citation_references(candidate: dict[str, Any]) -> Iterable[tuple[str, str]]:
+    for citation_id in _list_citation_ids(candidate.get("overview", {})):
+        yield "overview", citation_id
+    for citation_id in _list_citation_ids(candidate.get("mechanism", {})):
+        yield "mechanism", citation_id
     for field_name in (
         "actors",
         "claims",
@@ -304,11 +347,55 @@ def _collect_citation_ids(candidate: dict[str, Any]) -> set[str]:
         "glossary",
         "discussion_questions",
     ):
-        for item in candidate.get(field_name, []) or []:
-            ids.update(_list_citation_ids(item))
+        for index, item in enumerate(candidate.get(field_name, []) or [], start=1):
+            item_id = item.get("id") or item.get("term") or f"{field_name}[{index}]" if isinstance(item, dict) else f"{field_name}[{index}]"
+            for citation_id in _list_citation_ids(item):
+                yield f"{field_name}.{item_id}", citation_id
     for edge in (candidate.get("mechanism", {}) or {}).get("edges", []) or []:
-        ids.update(_list_citation_ids(edge))
-    return ids
+        edge_id = edge.get("id") if isinstance(edge, dict) else None
+        for citation_id in _list_citation_ids(edge):
+            yield f"mechanism.edges.{edge_id or 'edge'}", citation_id
+
+
+def _unique_in_first_use_order(citation_ids: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for citation_id in citation_ids:
+        if citation_id in seen:
+            continue
+        seen.add(citation_id)
+        ordered.append(citation_id)
+    return ordered
+
+
+def _reject_uncited_required_items(candidate: dict[str, Any]) -> None:
+    missing: list[str] = []
+    for field_name in ("overview", "mechanism"):
+        if isinstance(candidate.get(field_name), dict) and not _list_citation_ids(candidate[field_name]):
+            missing.append(field_name)
+    for field_name in (
+        "actors",
+        "claims",
+        "assumptions",
+        "risks",
+        "metrics",
+        "uncertainties",
+        "glossary",
+        "discussion_questions",
+    ):
+        for index, item in enumerate(candidate.get(field_name, []) or [], start=1):
+            if isinstance(item, dict) and not _list_citation_ids(item):
+                item_id = item.get("id") or item.get("term") or f"{field_name}[{index}]"
+                missing.append(str(item_id))
+    mechanism = candidate.get("mechanism", {}) or {}
+    for index, edge in enumerate(mechanism.get("edges", []) or [], start=1):
+        if isinstance(edge, dict) and not _list_citation_ids(edge):
+            missing.append(str(edge.get("id") or f"mechanism.edges[{index}]"))
+    if missing:
+        raise SynthesisError(
+            "semantic/citation validation",
+            "required factual content is missing citation IDs: " + ", ".join(missing[:12]),
+        )
 
 
 def _list_citation_ids(item: Any) -> list[str]:
@@ -318,18 +405,27 @@ def _list_citation_ids(item: Any) -> list[str]:
     return [citation_id for citation_id in value if isinstance(citation_id, str)]
 
 
-def _reject_modified_evidence(candidate: dict[str, Any], registry_by_id: dict[str, AllowedCitation]) -> None:
+def _reject_provider_controlled_evidence_fields(candidate: dict[str, Any]) -> None:
+    provider_controlled_fields = {
+        "page",
+        "quote",
+        "filename",
+        "source_filename",
+        "offset",
+        "start_offset",
+        "end_offset",
+    }
     for evidence in candidate.get("evidence", []) or []:
         if not isinstance(evidence, dict):
             continue
         evidence_id = evidence.get("id")
-        if evidence_id not in registry_by_id:
-            continue
-        allowed = registry_by_id[evidence_id]
-        if "page" in evidence and evidence["page"] != allowed.page:
-            raise SynthesisError("semantic/citation validation", f"{evidence_id} changed page number")
-        if "quote" in evidence and evidence["quote"] != allowed.quote:
-            raise SynthesisError("semantic/citation validation", f"{evidence_id} modified quotation")
+        blocked = sorted(field for field in provider_controlled_fields if field in evidence)
+        if blocked:
+            label = str(evidence_id) if evidence_id else "evidence item"
+            raise SynthesisError(
+                "semantic/citation validation",
+                f"{label} included provider-controlled evidence fields: {', '.join(blocked)}",
+            )
 
 
 def _reject_resource_like_actors(candidate: dict[str, Any]) -> None:

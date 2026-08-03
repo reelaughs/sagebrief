@@ -83,4 +83,32 @@ def _pages_by_number(pages: Iterable[PageText] | dict[int, str]) -> dict[int, st
 
 def _format_json_schema_error(error) -> str:
     path = ".".join(str(part) for part in error.absolute_path) or "<root>"
-    return f"{path}: {error.message}"
+    validator = error.validator
+    expected = error.validator_value
+    if validator == "maxItems":
+        return f"{path}: expected at most {expected} items"
+    if validator == "minItems":
+        return f"{path}: expected at least {expected} items"
+    if validator == "maxLength":
+        return f"{path}: expected string length at most {expected}"
+    if validator == "minLength":
+        return f"{path}: expected string length at least {expected}"
+    if validator == "type":
+        return f"{path}: expected JSON type {expected}"
+    if validator == "required":
+        missing = ", ".join(str(item) for item in expected)
+        return f"{path}: missing required field(s): {missing}"
+    if validator == "additionalProperties":
+        extra = sorted(set(error.instance) - set(error.schema.get("properties", {}))) if isinstance(error.instance, dict) else []
+        if extra:
+            return f"{path}: unexpected field(s): {', '.join(str(item) for item in extra)}"
+        return f"{path}: unexpected additional field"
+    if validator == "enum":
+        return f"{path}: expected one of the declared enum values"
+    if validator == "const":
+        return f"{path}: expected declared constant value"
+    if validator == "pattern":
+        return f"{path}: expected value matching declared pattern"
+    if validator in {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}:
+        return f"{path}: failed numeric constraint {validator}={expected}"
+    return f"{path}: failed schema constraint {validator}"

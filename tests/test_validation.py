@@ -64,6 +64,31 @@ def test_invalid_fixture_is_rejected(fixtures_dir):
         )
 
 
+def test_schema_errors_do_not_echo_source_quotes(fixtures_dir):
+    payload = load_json(fixtures_dir / "valid_briefing.json")
+    sensitive_quote = payload["evidence"][0]["quote"]
+    payload["evidence"] = [
+        {
+            **payload["evidence"][0],
+            "id": f"ev_{index:03d}",
+        }
+        for index in range(1, 42)
+    ]
+    extracted = extract_pdf_pages(fixtures_dir / "minimal.pdf")
+
+    with pytest.raises(BriefingValidationError) as exc_info:
+        validate_briefing_payload(
+            payload,
+            pages=extracted.pages,
+            filename=extracted.filename,
+            page_count=extracted.page_count,
+        )
+
+    message = str(exc_info.value)
+    assert "expected at most 40 items" in message
+    assert sensitive_quote not in message
+
+
 def test_valid_fixture_has_all_render_sections(fixtures_dir):
     payload = load_json(fixtures_dir / "valid_briefing.json")
     extracted = extract_pdf_pages(fixtures_dir / "minimal.pdf")

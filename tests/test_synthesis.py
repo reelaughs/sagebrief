@@ -10,6 +10,7 @@ from sagebrief.integrations.aiand import KimiCompletion
 from sagebrief.models import CitationRecord, MergedSectionAnalysis
 from sagebrief.pdf import extract_pdf_pages
 from sagebrief.synthesis import (
+    MAX_RESOLVED_EVIDENCE_ITEMS,
     SynthesisError,
     build_allowed_citation_registry,
     resolve_citations_from_registry,
@@ -30,8 +31,7 @@ def test_allowed_citation_registry_assigns_final_safe_ids(fixtures_dir):
 
 
 def test_synthesis_resolves_evidence_from_registry(fixtures_dir):
-    payload = _fixture_payload(fixtures_dir)
-    payload["evidence"][0]["section"] = "Model supplied section label"
+    payload = _provider_payload(fixtures_dir)
     registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
 
     resolved = resolve_citations_from_registry(payload, registry)
@@ -42,7 +42,7 @@ def test_synthesis_resolves_evidence_from_registry(fixtures_dir):
 
 
 def test_synthesis_rejects_unknown_citation_id(fixtures_dir):
-    payload = _fixture_payload(fixtures_dir)
+    payload = _provider_payload(fixtures_dir)
     payload["claims"][0]["citation_ids"] = ["ev_999"]
     registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
 
@@ -50,17 +50,68 @@ def test_synthesis_rejects_unknown_citation_id(fixtures_dir):
         resolve_citations_from_registry(payload, registry)
 
 
-def test_synthesis_rejects_modified_quote(fixtures_dir):
-    payload = _fixture_payload(fixtures_dir)
+def test_synthesis_rejects_provider_written_quote_or_page(fixtures_dir):
+    payload = _provider_payload(fixtures_dir)
     registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
-    payload["evidence"][0]["quote"] = "This quote is different from the validated source."
+    payload["evidence"][0]["quote"] = registry[0].quote
+    payload["evidence"][0]["page"] = registry[0].page
 
-    with pytest.raises(SynthesisError, match="modified quotation"):
+    with pytest.raises(SynthesisError, match="provider-controlled evidence fields"):
         resolve_citations_from_registry(payload, registry)
 
 
+def test_repeated_citation_references_resolve_to_unique_evidence(fixtures_dir):
+    payload = _provider_payload(fixtures_dir)
+    _set_all_citation_groups(payload, ["ev_001", "ev_002", "ev_003"])
+    payload["overview"]["citation_ids"] = ["ev_001", "ev_002", "ev_003"]
+    payload["claims"][0]["citation_ids"] = ["ev_001", "ev_002"]
+    payload["discussion_questions"][0]["citation_ids"] = ["ev_003"]
+    registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
+
+    resolved = resolve_citations_from_registry(payload, registry)
+
+    assert [item["id"] for item in resolved["evidence"]] == ["ev_001", "ev_002", "ev_003"]
+
+
+def test_resolved_evidence_uses_first_reference_order(fixtures_dir):
+    payload = _provider_payload(fixtures_dir)
+    payload["overview"]["citation_ids"] = ["ev_003", "ev_001"]
+    payload["mechanism"]["citation_ids"] = ["ev_002", "ev_003"]
+    registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
+
+    resolved = resolve_citations_from_registry(payload, registry)
+
+    assert [item["id"] for item in resolved["evidence"][:3]] == ["ev_003", "ev_001", "ev_002"]
+
+
+def test_exactly_forty_unique_citations_pass(fixtures_dir):
+    payload = _provider_payload(fixtures_dir)
+    registry = _large_registry(fixtures_dir, MAX_RESOLVED_EVIDENCE_ITEMS)
+    _assign_unique_citations(payload, MAX_RESOLVED_EVIDENCE_ITEMS)
+
+    resolved = resolve_citations_from_registry(payload, registry)
+
+    assert len(resolved["evidence"]) == MAX_RESOLVED_EVIDENCE_ITEMS
+    assert resolved["evidence"][-1]["id"] == "ev_040"
+
+
+def test_forty_one_unique_citations_are_rejected_without_truncation(fixtures_dir):
+    payload = _provider_payload(fixtures_dir)
+    registry = _large_registry(fixtures_dir, MAX_RESOLVED_EVIDENCE_ITEMS + 1)
+    _assign_unique_citations(payload, MAX_RESOLVED_EVIDENCE_ITEMS + 1)
+
+    with pytest.raises(SynthesisError) as exc_info:
+        resolve_citations_from_registry(payload, registry)
+
+    message = exc_info.value.sanitized_message
+    assert "too_many_unique_citation_ids" in message
+    assert "unique_citation_ids=41" in message
+    assert "limit=40" in message
+    assert "quote" not in message.lower()
+
+
 def test_synthesize_briefing_with_kimi_validates_one_call(fixtures_dir):
-    payload = _fixture_payload(fixtures_dir)
+    payload = _provider_payload(fixtures_dir)
     calls = []
 
     def completion(settings, *, messages, response_format):
@@ -82,30 +133,65 @@ def test_synthesize_briefing_with_kimi_validates_one_call(fixtures_dir):
     assert calls[0]["response_format"] == {"type": "json_object"}
     prompt = calls[0]["messages"][1]["content"]
     assert "allowed_citation_registry" in prompt
+    assert "document_wide_unique_citation_limit" in prompt
+    assert str(MAX_RESOLVED_EVIDENCE_ITEMS) in prompt
     assert "page_text" not in prompt
     assert "cit_0001" not in prompt
 
 
-def test_synthesize_briefing_uses_one_repair_request(fixtures_dir):
-    invalid = _fixture_payload(fixtures_dir)
+def test_synthesize_briefing_rejects_invalid_without_repair(fixtures_dir):
+    invalid = _provider_payload(fixtures_dir)
     invalid["claims"][0]["citation_ids"] = ["ev_999"]
-    valid = _fixture_payload(fixtures_dir)
-    responses = [invalid, valid]
+    calls = 0
 
     def completion(settings, *, messages, response_format):
-        return KimiCompletion(content=json.dumps(responses.pop(0)), finish_reason="stop")
+        nonlocal calls
+        calls += 1
+        return KimiCompletion(content=json.dumps(invalid), finish_reason="stop")
 
-    result = synthesize_briefing_with_kimi(
-        document=extract_pdf_pages(fixtures_dir / "minimal.pdf"),
-        merged=_merged_from_fixture(fixtures_dir),
-        document_hash="doc-hash",
-        settings=_settings(),
-        schema_path=schema_path(),
-        completion=completion,
-    )
+    with pytest.raises(SynthesisError, match="unknown citation IDs"):
+        synthesize_briefing_with_kimi(
+            document=extract_pdf_pages(fixtures_dir / "minimal.pdf"),
+            merged=_merged_from_fixture(fixtures_dir),
+            document_hash="doc-hash",
+            settings=_settings(),
+            schema_path=schema_path(),
+            completion=completion,
+        )
 
-    assert result.repair_used is True
-    assert not responses
+    assert calls == 1
+
+
+def test_synthesis_rejects_uncited_required_content(fixtures_dir):
+    payload = _provider_payload(fixtures_dir)
+    payload["overview"]["citation_ids"] = []
+    registry = build_allowed_citation_registry(_merged_from_fixture(fixtures_dir).citations)
+
+    with pytest.raises(SynthesisError):
+        resolve_citations_from_registry(payload, registry)
+
+
+def test_synthesis_rejects_schema_invalid_output_without_completion(fixtures_dir):
+    payload = _provider_payload(fixtures_dir)
+    payload.pop("overview")
+    calls = 0
+
+    def completion(settings, *, messages, response_format):
+        nonlocal calls
+        calls += 1
+        return KimiCompletion(content=json.dumps(payload), finish_reason="stop")
+
+    with pytest.raises(SynthesisError):
+        synthesize_briefing_with_kimi(
+            document=extract_pdf_pages(fixtures_dir / "minimal.pdf"),
+            merged=_merged_from_fixture(fixtures_dir),
+            document_hash="doc-hash",
+            settings=_settings(),
+            schema_path=schema_path(),
+            completion=completion,
+        )
+
+    assert calls == 1
 
 
 def test_synthesis_truncated_completion_is_sanitized(fixtures_dir):
@@ -177,6 +263,12 @@ def _fixture_payload(fixtures_dir):
     return payload
 
 
+def _provider_payload(fixtures_dir):
+    payload = _fixture_payload(fixtures_dir)
+    payload["evidence"] = [{"id": item["id"]} for item in payload["evidence"]]
+    return payload
+
+
 def _merged_from_fixture(fixtures_dir) -> MergedSectionAnalysis:
     payload = load_json(fixtures_dir / "valid_briefing.json")
     citations = [
@@ -194,6 +286,52 @@ def _merged_from_fixture(fixtures_dir) -> MergedSectionAnalysis:
         document_hash="doc-hash",
         citations=citations,
     )
+
+
+def _large_registry(fixtures_dir, count: int):
+    extracted = extract_pdf_pages(fixtures_dir / "minimal.pdf")
+    quote = "The issuer creates tokens when users deposit cash reserves."
+    assert quote in extracted.pages[0].text
+    citations = [
+        CitationRecord(id=f"cit_{index:04d}", chunk_id="chunk_001", page=1, quote=quote)
+        for index in range(1, count + 1)
+    ]
+    return build_allowed_citation_registry(citations)
+
+
+def _assign_unique_citations(payload: dict, count: int) -> None:
+    ids = [f"ev_{index:03d}" for index in range(1, count + 1)]
+    _set_all_citation_groups(payload, ["ev_001", "ev_002", "ev_003"])
+    groups = _citation_groups_for_assignment(payload)
+    cursor = 0
+    for group in groups:
+        if cursor >= count:
+            break
+        group["citation_ids"] = ids[cursor : cursor + 5]
+        cursor += len(group["citation_ids"])
+    assert cursor >= count
+
+
+def _set_all_citation_groups(payload: dict, citation_ids: list[str]) -> None:
+    for group in _citation_groups_for_assignment(payload):
+        group["citation_ids"] = list(citation_ids[:5])
+
+
+def _citation_groups_for_assignment(payload: dict) -> list[dict]:
+    groups = [payload["overview"], payload["mechanism"]]
+    for field_name in (
+        "actors",
+        "claims",
+        "assumptions",
+        "risks",
+        "metrics",
+        "uncertainties",
+        "glossary",
+        "discussion_questions",
+    ):
+        groups.extend(payload[field_name])
+    groups.extend(payload["mechanism"]["edges"])
+    return groups
 
 
 def _settings() -> Settings:

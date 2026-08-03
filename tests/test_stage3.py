@@ -57,7 +57,8 @@ from sagebrief.section_validation import (
     classify_quote_grounding,
     validate_section_extract,
 )
-from sagebrief.synthesis import build_allowed_citation_registry
+from sagebrief.synthesis import SynthesisError, SynthesisResult, build_allowed_citation_registry
+from sagebrief.validation import load_json, validate_briefing_payload
 
 
 def test_valid_section_extract_response_and_json_mode_request():
@@ -1685,7 +1686,14 @@ def test_stage4_controls_do_not_corrupt_stage3_success_on_exception(monkeypatch,
     def broken_synthesis(**_kwargs):
         nonlocal kimi_calls
         kimi_calls += 1
-        raise RuntimeError("synthetic synthesis failure")
+        raise SynthesisError(
+            "schema validation",
+            "synthetic synthesis failure",
+            finish_reason="stop",
+            prompt_tokens=101,
+            completion_tokens=202,
+            total_tokens=303,
+        )
 
     monkeypatch.setattr(app, "synthesize_briefing_with_kimi", broken_synthesis)
 
@@ -1706,6 +1714,10 @@ def test_stage4_controls_do_not_corrupt_stage3_success_on_exception(monkeypatch,
 
     assert kimi_calls == 1
     assert session_state["synthesis_status"] == "failed"
+    assert session_state["synthesis_finish_reason"] == "stop"
+    assert session_state["synthesis_prompt_tokens"] == 101
+    assert session_state["synthesis_completion_tokens"] == 202
+    assert session_state["synthesis_total_tokens"] == 303
     assert session_state["analysis_status"] == "ready_for_synthesis"
     assert session_state["analysis_result"] is analysis_result
     assert session_state["section_map_results"] == analysis_result.map_results
@@ -1715,6 +1727,93 @@ def test_stage4_controls_do_not_corrupt_stage3_success_on_exception(monkeypatch,
 
     assert session_state["analysis_result"] is analysis_result
     assert session_state["analysis_status"] == "ready_for_synthesis"
+
+
+def test_stage4_generate_click_runs_once_and_rerender_uses_cache(monkeypatch, fixtures_dir):
+    import app
+
+    fake_st = FakeStreamlit()
+    monkeypatch.setattr(app, "st", fake_st)
+
+    extraction = extract_upload_to_pipeline((fixtures_dir / "minimal.pdf").read_bytes(), filename="minimal.pdf")
+    session_state = fake_st.session_state
+    app.store_extraction_state(session_state, extraction)
+    app._ensure_session_defaults()
+
+    extract_one = SectionExtract.model_validate(_valid_payload(chunk_id="chunk_001"))
+    extract_two = SectionExtract.model_validate(_valid_payload(chunk_id="chunk_002"))
+    merged = merge_section_extracts(
+        [extract_one, extract_two],
+        prompt_version="v1",
+        model="doubleword-model",
+        document_hash=extraction.document_hash,
+    )
+    analysis_result = AnalysisPipelineResult(
+        cache_key="analysis-cache",
+        map_results=[
+            ExtractionJobResult(
+                chunk_id="chunk_001",
+                extract=extract_one,
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            ),
+            ExtractionJobResult(
+                chunk_id="chunk_002",
+                extract=extract_two,
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            ),
+        ],
+        merged=merged,
+        required_chunk_count=2,
+    )
+    store_analysis_state(session_state, analysis_result)
+    briefing_payload = load_json(fixtures_dir / "valid_briefing.json")
+    briefing = validate_briefing_payload(
+        briefing_payload,
+        pages=extraction.document.pages,
+        filename=extraction.document.filename,
+        page_count=extraction.document.page_count,
+    )
+    calls = 0
+
+    def successful_synthesis(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return SynthesisResult(
+            briefing=briefing,
+            cache_key="stage4-cache",
+            finish_reason="stop",
+            prompt_tokens=111,
+            completion_tokens=222,
+            total_tokens=333,
+        )
+
+    monkeypatch.setattr(app, "synthesize_briefing_with_kimi", successful_synthesis)
+    monkeypatch.setattr(app, "synthesis_cache_key", lambda **_kwargs: "stage4-cache")
+
+    app._render_synthesis_controls(extraction.document, _settings())
+
+    assert "Generate briefing" in fake_st.buttons
+    assert calls == 0
+
+    fake_st.clicked_labels = {"Generate briefing"}
+    app._render_synthesis_controls(extraction.document, _settings())
+
+    assert calls == 1
+    assert session_state["synthesis_status"] == "passed"
+    assert session_state["briefing"] is briefing
+    assert session_state["synthesis_finish_reason"] == "stop"
+    assert session_state["synthesis_prompt_tokens"] == 111
+    assert session_state["synthesis_completion_tokens"] == 222
+    assert session_state["synthesis_total_tokens"] == 333
+    assert session_state["analysis_status"] == "ready_for_synthesis"
+
+    fake_st.clicked_labels = set()
+    app._render_synthesis_controls(extraction.document, _settings())
+
+    assert calls == 1
+    assert any("Briefing generated from validated section analysis." in item for item in fake_st.captions)
 
 
 class FakeOpenAIClient:

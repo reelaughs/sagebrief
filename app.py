@@ -302,12 +302,14 @@ def _run_synthesis(extracted_document, merged, document_hash: str, settings: Set
                 settings=settings,
                 schema_path=schema_path(),
             )
+        _store_synthesis_metadata(result)
         store_briefing_state(st.session_state, result.briefing, cache_key=result.cache_key)
         if result.repair_used:
             st.warning("Briefing generated after one validation repair.")
         else:
             st.success("Briefing generated.")
     except Exception as exc:
+        _store_synthesis_error_metadata(exc)
         st.session_state["briefing"] = None
         st.session_state["synthesis_status"] = "failed"
         st.session_state["synthesis_error"] = sanitize_synthesis_error(exc)
@@ -571,6 +573,10 @@ def _ensure_session_defaults() -> None:
     st.session_state.setdefault("synthesis_error", None)
     st.session_state.setdefault("synthesis_cache_key", None)
     st.session_state.setdefault("synthesis_running", False)
+    st.session_state.setdefault("synthesis_finish_reason", None)
+    st.session_state.setdefault("synthesis_prompt_tokens", None)
+    st.session_state.setdefault("synthesis_completion_tokens", None)
+    st.session_state.setdefault("synthesis_total_tokens", None)
     _clear_incompatible_analysis_state()
     st.session_state.setdefault("analysis_state_version", ANALYSIS_STATE_VERSION)
 
@@ -607,6 +613,7 @@ def _clear_extraction_state() -> None:
     st.session_state["synthesis_error"] = None
     st.session_state["synthesis_cache_key"] = None
     st.session_state["synthesis_running"] = False
+    _clear_synthesis_metadata()
 
 
 def _clear_analysis_state() -> None:
@@ -623,6 +630,7 @@ def _clear_analysis_state() -> None:
     st.session_state["synthesis_error"] = None
     st.session_state["synthesis_cache_key"] = None
     st.session_state["synthesis_running"] = False
+    _clear_synthesis_metadata()
     st.session_state["analysis_state_version"] = ANALYSIS_STATE_VERSION
 
 
@@ -669,6 +677,41 @@ def _render_development_build_info() -> None:
         st.caption(f"analysis state version: {ANALYSIS_STATE_VERSION}")
         st.caption(f"analysis status: {st.session_state.get('analysis_status') or 'not run'}")
         st.caption(f"synthesis status: {st.session_state.get('synthesis_status') or 'not run'}")
+        if st.session_state.get("synthesis_finish_reason") is not None:
+            st.caption(f"synthesis finish reason: {st.session_state.get('synthesis_finish_reason')}")
+        usage = {
+            "prompt_tokens": st.session_state.get("synthesis_prompt_tokens"),
+            "completion_tokens": st.session_state.get("synthesis_completion_tokens"),
+            "total_tokens": st.session_state.get("synthesis_total_tokens"),
+        }
+        if any(value is not None for value in usage.values()):
+            st.caption(
+                "synthesis token usage: "
+                f"prompt={usage['prompt_tokens'] or 'unknown'}, "
+                f"completion={usage['completion_tokens'] or 'unknown'}, "
+                f"total={usage['total_tokens'] or 'unknown'}"
+            )
+
+
+def _store_synthesis_metadata(result) -> None:
+    st.session_state["synthesis_finish_reason"] = getattr(result, "finish_reason", None)
+    st.session_state["synthesis_prompt_tokens"] = getattr(result, "prompt_tokens", None)
+    st.session_state["synthesis_completion_tokens"] = getattr(result, "completion_tokens", None)
+    st.session_state["synthesis_total_tokens"] = getattr(result, "total_tokens", None)
+
+
+def _store_synthesis_error_metadata(exc: Exception) -> None:
+    st.session_state["synthesis_finish_reason"] = getattr(exc, "finish_reason", None)
+    st.session_state["synthesis_prompt_tokens"] = getattr(exc, "prompt_tokens", None)
+    st.session_state["synthesis_completion_tokens"] = getattr(exc, "completion_tokens", None)
+    st.session_state["synthesis_total_tokens"] = getattr(exc, "total_tokens", None)
+
+
+def _clear_synthesis_metadata() -> None:
+    st.session_state["synthesis_finish_reason"] = None
+    st.session_state["synthesis_prompt_tokens"] = None
+    st.session_state["synthesis_completion_tokens"] = None
+    st.session_state["synthesis_total_tokens"] = None
 
 
 def _build_identifier() -> str:
