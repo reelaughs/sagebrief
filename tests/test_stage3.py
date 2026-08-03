@@ -24,6 +24,7 @@ from sagebrief.integrations.doubleword import (
     map_sections_through_doubleword,
     parse_provider_json_object,
     response_schema_status,
+    should_retry_suspicious_abstention,
     validate_request_chunk_context,
 )
 from sagebrief.merge import merge_section_extracts
@@ -44,6 +45,7 @@ from sagebrief.semantic_chunking import (
     provider_request_estimate,
 )
 from sagebrief.section_validation import (
+    CitationGroundingDiagnostic,
     REASON_CITED_PAGE_OUTSIDE_CHUNK,
     REASON_ELLIPSIS,
     REASON_LINE_WRAP_HYPHENATION,
@@ -51,6 +53,7 @@ from sagebrief.section_validation import (
     REASON_NOT_PRESENT,
     REASON_SUBSTANTIVE_MISMATCH,
     REASON_UNICODE_PUNCTUATION,
+    SectionExtractValidationError,
     classify_quote_grounding,
     validate_section_extract,
 )
@@ -652,11 +655,12 @@ def test_content_bearing_chunk_cannot_silently_pass_with_all_empty_output():
     result = extract_section(client, "model", chunk, _pages(), json_mode=True, max_attempts=1)
 
     assert not result.passed
-    assert result.failure_category == "suspicious_empty_extraction"
-    assert result.response_schema_validation_passed is True
-    assert result.citation_validation_passed is True
+    assert result.failure_category == "response_schema"
+    assert result.response_schema_validation_passed is False
+    assert result.citation_validation_passed is False
+    assert should_retry_suspicious_abstention(result, chunk, build_evidence_registry(chunk))
     assert result.structural_diagnostic is not None
-    assert result.structural_diagnostic.failure_stage == "semantic"
+    assert result.structural_diagnostic.failure_stage == "schema"
     assert result.structural_diagnostic.finish_reason == "stop"
     assert result.structural_diagnostic.token_usage is not None
     assert result.structural_diagnostic.token_usage.total_tokens == 789
@@ -700,6 +704,200 @@ def test_overlong_mechanism_relation_reports_length_without_content():
     assert issue.expected_type == "string length within configured maximum"
     assert issue.received_type == "string length 81"
     assert "x" not in issue.received_type
+
+
+def test_content_bearing_suspicious_abstention_triggers_one_corrective_retry():
+    client = FakeOpenAIClient(
+        [
+            json.dumps(_empty_provider_payload(_chunk(), disposition="supported_content")),
+            json.dumps(_provider_payload_from_canonical(_valid_payload())),
+        ]
+    )
+
+    result = extract_section(
+        client,
+        "model",
+        _chunk(),
+        _pages(),
+        json_mode=True,
+        max_attempts=1,
+        allow_abstention_retry=True,
+    )
+
+    assert result.passed
+    assert len(client.calls) == 2
+    assert result.initial_call_count == 1
+    assert result.corrective_abstention_retry_count == 1
+    assert result.automatic_retry_count == 0
+
+
+def test_corrective_prompt_contains_required_abstention_instruction():
+    client = FakeOpenAIClient(
+        [
+            json.dumps(_empty_provider_payload(_chunk(), disposition="supported_content")),
+            json.dumps(_provider_payload_from_canonical(_valid_payload())),
+        ]
+    )
+
+    extract_section(
+        client,
+        "model",
+        _chunk(),
+        _pages(),
+        json_mode=True,
+        max_attempts=1,
+        allow_abstention_retry=True,
+    )
+
+    corrective_text = "\n".join(message["content"] for message in client.calls[1]["messages"])
+    assert "Corrective abstention retry" in corrective_text
+    assert "classified by the application as content-bearing" in corrective_text
+    assert "prior attempt returned no supported semantic items" in corrective_text
+    assert "Inspect the supplied evidence registry again" in corrective_text
+    assert "using only supplied evidence_ids" in corrective_text
+    assert "Omit unsupported individual items" in corrective_text
+
+
+def test_repeated_abstention_stops_after_two_total_calls():
+    client = FakeOpenAIClient(
+        [
+            json.dumps(_empty_provider_payload(_chunk(), disposition="supported_content")),
+            json.dumps(_empty_provider_payload(_chunk(), disposition="supported_content")),
+        ]
+    )
+
+    result = extract_section(
+        client,
+        "model",
+        _chunk(),
+        _pages(),
+        json_mode=True,
+        max_attempts=1,
+        allow_abstention_retry=True,
+    )
+
+    assert not result.passed
+    assert len(client.calls) == 2
+    assert result.failure_category == "persistent_suspicious_empty_extraction"
+    assert result.corrective_abstention_retry_count == 1
+
+
+def test_title_only_no_relevant_abstention_does_not_corrective_retry():
+    chunk = _title_only_chunk()
+    client = FakeOpenAIClient([json.dumps(_empty_provider_payload(chunk, disposition="no_relevant_content"))])
+
+    result = extract_section(
+        client,
+        "model",
+        chunk,
+        _title_only_pages(),
+        json_mode=True,
+        max_attempts=1,
+        allow_abstention_retry=True,
+    )
+
+    assert result.passed
+    assert len(client.calls) == 1
+    assert result.corrective_abstention_retry_count == 0
+
+
+def test_content_bearing_no_relevant_abstention_triggers_corrective_retry():
+    client = FakeOpenAIClient(
+        [
+            json.dumps(_empty_provider_payload(_chunk(), disposition="no_relevant_content")),
+            json.dumps(_provider_payload_from_canonical(_valid_payload())),
+        ]
+    )
+
+    result = extract_section(
+        client,
+        "model",
+        _chunk(),
+        _pages(),
+        json_mode=True,
+        max_attempts=1,
+        allow_abstention_retry=True,
+    )
+
+    assert result.passed
+    assert len(client.calls) == 2
+    assert result.corrective_abstention_retry_count == 1
+
+
+def test_unknown_evidence_id_is_not_corrective_retried():
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["claims"][0]["evidence_ids"] = ["evidence_chunk_001_9999"]
+    client = FakeOpenAIClient([json.dumps(payload)])
+
+    result = extract_section(
+        client,
+        "model",
+        _chunk(),
+        _pages(),
+        json_mode=True,
+        max_attempts=1,
+        allow_abstention_retry=True,
+    )
+
+    assert not result.passed
+    assert len(client.calls) == 1
+    assert result.corrective_abstention_retry_count == 0
+
+
+def test_citation_failure_is_not_corrective_retried(monkeypatch):
+    def validation_failure(*_args, **_kwargs):
+        raise SectionExtractValidationError(
+            [
+                CitationGroundingDiagnostic(
+                    citation_id="claims[0]",
+                    cited_page=1,
+                    quotation_length=10,
+                    reason_code=REASON_NOT_PRESENT,
+                    exact_match_passed=False,
+                    unicode_whitespace_match_passed=False,
+                    line_wrap_hyphenation_match_passed=False,
+                    typographic_punctuation_match_passed=False,
+                )
+            ]
+        )
+
+    monkeypatch.setattr(doubleword, "validate_section_extract", validation_failure)
+    client = FakeOpenAIClient([json.dumps(_provider_payload_from_canonical(_valid_payload()))])
+
+    result = extract_section(
+        client,
+        "model",
+        _chunk(),
+        _pages(),
+        json_mode=True,
+        max_attempts=1,
+        allow_abstention_retry=True,
+    )
+
+    assert not result.passed
+    assert result.failure_category == "citation_validation"
+    assert len(client.calls) == 1
+    assert result.corrective_abstention_retry_count == 0
+
+
+def test_ordinary_schema_failure_is_not_corrective_retried():
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["mechanisms"][0]["relation"] = "x" * 81
+    client = FakeOpenAIClient([json.dumps(payload)])
+
+    result = extract_section(
+        client,
+        "model",
+        _chunk(),
+        _pages(),
+        json_mode=True,
+        max_attempts=1,
+        allow_abstention_retry=True,
+    )
+
+    assert not result.passed
+    assert len(client.calls) == 1
+    assert result.corrective_abstention_retry_count == 0
 
 
 def test_mixed_title_plus_substantive_pages_is_content_bearing():
@@ -1194,6 +1392,72 @@ def test_pipeline_stop_on_first_failure_submits_only_first_failed_chunk():
     assert not result.ready_for_synthesis
 
 
+def test_stop_on_first_terminal_failure_after_corrective_retry(monkeypatch):
+    first_payload = _empty_provider_payload(_chunk("chunk_001"), disposition="supported_content")
+    second_payload = _empty_provider_payload(_chunk("chunk_001"), disposition="supported_content")
+    client = FakeOpenAIClient([json.dumps(first_payload), json.dumps(second_payload)])
+    monkeypatch.setattr(doubleword, "doubleword_client_from_env", lambda settings: client)
+
+    result = map_sections_through_doubleword(
+        [_chunk("chunk_001"), _chunk("chunk_002")],
+        _pages(),
+        _settings(),
+        json_mode=True,
+        max_attempts=1,
+        stop_on_first_failure=True,
+        allow_abstention_retry=True,
+    )
+
+    assert len(client.calls) == 2
+    assert [item.chunk_id for item in result] == ["chunk_001"]
+    assert result[0].failure_category == "persistent_suspicious_empty_extraction"
+    assert result[0].corrective_abstention_retry_count == 1
+
+
+def test_successful_existing_chunk_is_not_called_again_on_retry():
+    existing = [
+        ExtractionJobResult(
+            chunk_id="chunk_001",
+            extract=SectionExtract.model_validate(_valid_payload(chunk_id="chunk_001")),
+            response_schema_validation_passed=True,
+            citation_validation_passed=True,
+        ),
+        ExtractionJobResult(
+            chunk_id="chunk_002",
+            extract=None,
+            error="suspicious empty extraction",
+            failure_category="suspicious_empty_extraction",
+        ),
+    ]
+    seen_chunks = []
+
+    def mapper(chunks, pages, settings, **kwargs):
+        seen_chunks.extend(chunk.id for chunk in chunks if chunk.id in kwargs["retry_chunk_ids"])
+        return [
+            ExtractionJobResult(
+                chunk_id="chunk_002",
+                extract=SectionExtract.model_validate(_valid_payload(chunk_id="chunk_002")),
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+                corrective_abstention_retry_count=1,
+            )
+        ]
+
+    result = run_doubleword_analysis(
+        document=_document(),
+        chunks=[_chunk("chunk_001"), _chunk("chunk_002")],
+        document_hash="hash-a",
+        settings=_settings(),
+        existing_results=existing,
+        retry_chunk_ids={"chunk_002"},
+        mapper=mapper,
+    )
+
+    assert seen_chunks == ["chunk_002"]
+    assert result.map_results[0].extract == existing[0].extract
+    assert result.ready_for_synthesis
+
+
 def test_app_controlled_verification_uses_zero_automatic_retries(monkeypatch):
     import app
 
@@ -1228,6 +1492,7 @@ def test_app_controlled_verification_uses_zero_automatic_retries(monkeypatch):
 
     assert captured["max_attempts"] == 1
     assert captured["stop_on_first_failure"] is True
+    assert captured["allow_abstention_retry"] is True
     assert app.APP_SECTION_EXTRACTION_AUTOMATIC_RETRIES == 0
 
 

@@ -251,6 +251,7 @@ def _run_analysis(extracted_document, document_chunks: list, settings: Settings,
             json_mode=True,
             max_attempts=APP_SECTION_EXTRACTION_AUTOMATIC_RETRIES + 1,
             stop_on_first_failure=True,
+            allow_abstention_retry=True,
             existing_results=st.session_state.get("section_map_results") or [],
             retry_chunk_ids=retry_chunk_ids,
             progress_callback=update_progress,
@@ -394,7 +395,9 @@ def _render_section_review() -> None:
             st.caption(
                 f"response schema: {_response_schema_status(result)} | "
                 f"citation validation: {_citation_validation_status(result)} | "
-                f"initial requests: 1 | automatic retries: {_result_attr(result, 'automatic_retry_count', 0)} | "
+                f"initial calls: {_result_attr(result, 'initial_call_count', 1)} | "
+                f"corrective abstention retries: {_result_attr(result, 'corrective_abstention_retry_count', 0)} | "
+                f"other automatic retries: {_result_attr(result, 'automatic_retry_count', 0)} | "
                 f"explicit user retries: {_result_attr(result, 'user_retry_count', 0)}"
             )
             failure_category = _result_attr(result, "failure_category", None)

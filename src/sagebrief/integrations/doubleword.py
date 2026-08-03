@@ -283,6 +283,8 @@ class ExtractionJobResult:
     chunk_id: str
     extract: SectionExtract | None
     error: str | None = None
+    initial_call_count: int = 1
+    corrective_abstention_retry_count: int = 0
     automatic_retry_count: int = 0
     user_retry_count: int = 0
     response_schema_validation_passed: bool = False
@@ -304,7 +306,7 @@ class ExtractionJobResult:
 
     @property
     def retry_count(self) -> int:
-        return self.automatic_retry_count + self.user_retry_count
+        return self.automatic_retry_count + self.corrective_abstention_retry_count + self.user_retry_count
 
 
 def response_schema_status(result: object) -> Literal["passed", "failed", "not run"]:
@@ -413,6 +415,7 @@ def map_sections_through_doubleword(
     json_mode: bool,
     max_attempts: int = 2,
     stop_on_first_failure: bool = False,
+    allow_abstention_retry: bool = False,
     retry_chunk_ids: set[str] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> list[ExtractionJobResult]:
@@ -435,6 +438,7 @@ def map_sections_through_doubleword(
                     pages,
                     json_mode=json_mode,
                     max_attempts=max_attempts,
+                    allow_abstention_retry=allow_abstention_retry,
                 )
             except (APIConnectionError, APITimeoutError, httpx.TransportError) as exc:
                 result = ExtractionJobResult(
@@ -475,6 +479,7 @@ def map_sections_through_doubleword(
                 pages,
                 json_mode=json_mode,
                 max_attempts=max_attempts,
+                allow_abstention_retry=allow_abstention_retry,
             ): chunk.id
             for chunk in selected_chunks
         }
@@ -525,6 +530,7 @@ def extract_section(
     *,
     json_mode: bool,
     max_attempts: int = 2,
+    allow_abstention_retry: bool = False,
 ) -> ExtractionJobResult:
     evidence_registry = build_evidence_registry(chunk)
     messages = build_section_extract_messages(
@@ -532,6 +538,66 @@ def extract_section(
         evidence_registry=evidence_registry,
         strict_json_only=not json_mode,
     )
+    result = _extract_section_attempts(
+        client,
+        model,
+        chunk,
+        pages,
+        json_mode=json_mode,
+        max_attempts=max_attempts,
+        evidence_registry=evidence_registry,
+        messages=messages,
+    )
+    if allow_abstention_retry and should_retry_suspicious_abstention(result, chunk, evidence_registry):
+        corrective_messages = build_section_extract_messages(
+            chunk,
+            evidence_registry=evidence_registry,
+            strict_json_only=not json_mode,
+            corrective_abstention_retry=True,
+        )
+        corrective = _extract_section_attempts(
+            client,
+            model,
+            chunk,
+            pages,
+            json_mode=json_mode,
+            max_attempts=1,
+            evidence_registry=evidence_registry,
+            messages=corrective_messages,
+        )
+        if corrective.passed:
+            return replace(
+                corrective,
+                initial_call_count=result.initial_call_count,
+                corrective_abstention_retry_count=1,
+            )
+        if should_retry_suspicious_abstention(corrective, chunk, evidence_registry):
+            return replace(
+                corrective,
+                error="persistent suspicious empty extraction",
+                failure_category="persistent_suspicious_empty_extraction",
+                initial_call_count=result.initial_call_count,
+                corrective_abstention_retry_count=1,
+            )
+        return replace(
+            corrective,
+            initial_call_count=result.initial_call_count,
+            corrective_abstention_retry_count=1,
+        )
+    return result
+
+
+def _extract_section_attempts(
+    client: OpenAI,
+    model: str,
+    chunk: TextChunk,
+    pages: list[PageText],
+    *,
+    json_mode: bool,
+    max_attempts: int,
+    evidence_registry: list[EvidencePassage],
+    messages: list[dict[str, str]],
+) -> ExtractionJobResult:
 
     for attempt in range(max(1, max_attempts)):
         raw_data: dict[str, Any] | None = None
@@ -715,6 +781,7 @@ def extract_section(
                     pages,
                     json_mode=False,
                     max_attempts=max_attempts,
+                    allow_abstention_retry=False,
                 )
             raise
 
@@ -726,6 +793,7 @@ def build_section_extract_messages(
     *,
     evidence_registry: list[EvidencePassage] | None = None,
     strict_json_only: bool,
+    corrective_abstention_retry: bool = False,
 ) -> list[dict[str, str]]:
     validate_request_chunk_context(chunk)
     evidence_registry = evidence_registry or build_evidence_registry(chunk)
@@ -737,6 +805,16 @@ def build_section_extract_messages(
         substantive_note = (
             "Pages 2-3 contain substantive source material. Do not treat a title page within a multi-page "
             "chunk as making the whole chunk non-substantive.\n"
+        )
+    corrective_note = ""
+    if corrective_abstention_retry:
+        corrective_note = (
+            "Corrective abstention retry: the supplied page has already been classified by the application "
+            "as content-bearing. The prior attempt returned no supported semantic items. Inspect the supplied "
+            "evidence registry again. Return directly supported actors, resources, relationships, claims, "
+            "mechanisms, assumptions, risks, metrics, uncertainties, glossary terms, or evidence using only "
+            "supplied evidence_ids. Omit unsupported individual items. Use no_relevant_content only if there "
+            "is genuinely no briefing-relevant evidence in the supplied registry.\n\n"
         )
     return [
         {
@@ -771,6 +849,7 @@ def build_section_extract_messages(
                 f"Chunk pages: {chunk.pages!r}\n"
                 f"Evidence passage counts by page: {evidence_summary}\n"
                 f"{substantive_note}\n"
+                f"{corrective_note}"
                 "Extract document profile, actors and roles, actor/resource relationships, claims, "
                 "mechanism steps and directed relationships, assumptions, evidence, risks and trade-offs, "
                 "metrics and definitions, uncertainties, glossary terms, and supporting evidence IDs.\n\n"
@@ -884,6 +963,12 @@ def _resolve_provider_evidence_ids(
     chunk: TextChunk | None,
 ) -> dict[str, Any]:
     provider = ProviderSectionExtract.model_validate(payload)
+    if (
+        provider.extraction_disposition == "no_relevant_content"
+        and chunk is not None
+        and chunk_has_substantive_text(chunk, evidence_registry)
+    ):
+        raise ProviderEvidenceResolutionError("no_relevant_content_on_content_bearing_chunk")
     evidence_lookup = registry_by_id(evidence_registry)
     chunk_pages = set(chunk.pages if chunk is not None else provider.pages)
 
@@ -1085,6 +1170,30 @@ def is_suspicious_empty_extraction(
         bool(evidence_registry)
         and chunk_has_substantive_text(chunk, evidence_registry)
         and section_extract_supported_item_count(extract) == 0
+    )
+
+
+def should_retry_suspicious_abstention(
+    result: ExtractionJobResult,
+    chunk: TextChunk,
+    evidence_registry: list[EvidencePassage],
+) -> bool:
+    if not chunk_has_substantive_text(chunk, evidence_registry):
+        return False
+    if result.failure_category == "suspicious_empty_extraction":
+        return True
+    if result.failure_category != "response_schema":
+        return False
+    if result.error == "ProviderEvidenceResolutionError: no_relevant_content_on_content_bearing_chunk":
+        return True
+    if result.error == "no_relevant_content_on_content_bearing_chunk":
+        return True
+    return any(
+        issue.issue in {
+            "supported_content_with_no_semantic_items",
+            "no_relevant_content_on_content_bearing_chunk",
+        }
+        for issue in result.schema_validation_issues
     )
 
 
