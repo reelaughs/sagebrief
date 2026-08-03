@@ -190,7 +190,11 @@ class ProviderClaim(ProviderEvidenceMixin):
 
 class ProviderMechanism(ProviderEvidenceMixin):
     label: str = Field(min_length=2, max_length=120)
-    relation: str = Field(min_length=2, max_length=80)
+    relation: str = Field(
+        min_length=2,
+        max_length=80,
+        description="Short relationship label, not explanatory prose.",
+    )
 
 
 class ProviderAssumption(ProviderEvidenceMixin):
@@ -254,12 +258,12 @@ class ProviderSectionExtract(ProviderModel):
         supported_item_count = _provider_supported_item_count(self)
         if self.extraction_disposition == "supported_content":
             if self.no_relevant_reason is not None:
-                raise ValueError("no_relevant_reason must be null for supported_content")
+                raise ValueError("supported_content_with_no_relevant_reason")
             if supported_item_count == 0:
-                raise ValueError("supported_content requires at least one supported semantic item")
+                raise ValueError("supported_content_with_no_semantic_items")
         else:
             if self.no_relevant_reason is None:
-                raise ValueError("no_relevant_content requires a no_relevant_reason")
+                raise ValueError("no_relevant_content_missing_reason")
         return self
 
 
@@ -408,6 +412,7 @@ def map_sections_through_doubleword(
     *,
     json_mode: bool,
     max_attempts: int = 2,
+    stop_on_first_failure: bool = False,
     retry_chunk_ids: set[str] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> list[ExtractionJobResult]:
@@ -416,6 +421,49 @@ def map_sections_through_doubleword(
     selected_chunks = [chunk for chunk in chunks if retry_chunk_ids is None or chunk.id in retry_chunk_ids]
     results: list[ExtractionJobResult] = []
     completed = 0
+
+    if stop_on_first_failure:
+        for chunk in selected_chunks:
+            completed += 1
+            if progress_callback is not None:
+                progress_callback(completed, len(selected_chunks), chunk.id)
+            try:
+                result = extract_section(
+                    client,
+                    settings.doubleword_model,
+                    chunk,
+                    pages,
+                    json_mode=json_mode,
+                    max_attempts=max_attempts,
+                )
+            except (APIConnectionError, APITimeoutError, httpx.TransportError) as exc:
+                result = ExtractionJobResult(
+                    chunk_id=chunk.id,
+                    extract=None,
+                    error=sanitize_provider_error(exc),
+                    failure_category="transport",
+                    structural_diagnostic=StructuralDiagnostic(
+                        failure_stage="transport",
+                        json_mode_requested=json_mode,
+                        error=sanitize_provider_error(exc),
+                    ),
+                )
+            except Exception as exc:
+                result = ExtractionJobResult(
+                    chunk_id=chunk.id,
+                    extract=None,
+                    error="internal application error: " + sanitize_provider_error(exc),
+                    failure_category="internal_application_error",
+                    structural_diagnostic=StructuralDiagnostic(
+                        failure_stage="internal_application_error",
+                        json_mode_requested=json_mode,
+                        error=sanitize_provider_error(exc),
+                    ),
+                )
+            results.append(result)
+            if not result.passed:
+                break
+        return results
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
@@ -703,6 +751,8 @@ def build_section_extract_messages(
                 "evidence into one citation; cite multiple evidence_ids when multiple contiguous passages "
                 "are needed. "
                 "Use not_stated instead of guessing when a requested detail is absent. "
+                "For mechanisms[].relation, return a short relationship label of a few words, not an "
+                "explanatory sentence or paragraph. "
                 "Set extraction_disposition to supported_content when any briefing-relevant stablecoin "
                 "content is present. Set extraction_disposition to no_relevant_content only when the supplied "
                 "evidence contains no briefing-relevant material, and then choose no_relevant_reason from "
@@ -734,7 +784,7 @@ def build_section_extract_messages(
                 'resources [{"name":"","entity_type":"","description":"","evidence_ids":["evidence_chunk_001_0001"]}], '
                 'actor_relationships [{"source":"","target":"","relationship":"","evidence_ids":["evidence_chunk_001_0001"]}], '
                 'claims [{"statement":"","claim_type":"","evidence_ids":["evidence_chunk_001_0001"]}], '
-                'mechanisms [{"label":"","relation":"","evidence_ids":["evidence_chunk_001_0001"]}], '
+                'mechanisms [{"label":"","relation":"short relationship label","evidence_ids":["evidence_chunk_001_0001"]}], '
                 'mechanism_relationships [{"source":"","target":"","relationship":"","evidence_ids":["evidence_chunk_001_0001"]}], '
                 'evidence [{"evidence_ids":["evidence_chunk_001_0001"]}], '
                 'assumptions [{"statement":"","evidence_ids":["evidence_chunk_001_0001"]}], '
@@ -976,6 +1026,7 @@ def structural_diagnostic(
         "json_parse",
         "schema",
         "citation",
+        "semantic",
         "internal_application_error",
         "none",
     ],
@@ -1184,13 +1235,17 @@ def _schema_issue_from_error(error: dict) -> SchemaValidationIssue:
     issue_type = str(error.get("type", "validation_error"))
     return SchemaValidationIssue(
         path=path,
-        issue=_schema_issue_label(issue_type),
+        issue=_schema_issue_label(issue_type, error),
         expected_type=_expected_json_type(issue_type),
         received_type=_received_json_type(error),
     )
 
 
-def _schema_issue_label(issue_type: str) -> str:
+def _schema_issue_label(issue_type: str, error: dict | None = None) -> str:
+    if issue_type == "value_error" and error:
+        ctx_error = (error.get("ctx") or {}).get("error")
+        if ctx_error is not None:
+            return str(ctx_error)
     if issue_type == "missing":
         return "missing field"
     if issue_type == "extra_forbidden":
@@ -1204,6 +1259,8 @@ def _expected_json_type(issue_type: str) -> str:
     if issue_type == "extra_forbidden":
         return "field not allowed"
     if issue_type.startswith("string"):
+        if issue_type == "string_too_long":
+            return "string length within configured maximum"
         return "string"
     if issue_type.startswith("int"):
         return "integer"
@@ -1229,6 +1286,8 @@ def _received_json_type(error: dict) -> str:
     if isinstance(value, bool):
         return "boolean"
     if isinstance(value, str):
+        if error.get("type") == "string_too_long":
+            return f"string length {len(value)}"
         return "string"
     if isinstance(value, int):
         return "integer"

@@ -37,6 +37,12 @@ from sagebrief.pipeline import (
     run_doubleword_analysis,
     store_analysis_state,
 )
+from sagebrief.semantic_chunking import (
+    MAX_PROVIDER_EVIDENCE_PASSAGES,
+    MAX_PROVIDER_REGISTRY_TOKENS,
+    build_provider_semantic_chunks,
+    provider_request_estimate,
+)
 from sagebrief.section_validation import (
     REASON_CITED_PAGE_OUTSIDE_CHUNK,
     REASON_ELLIPSIS,
@@ -668,6 +674,32 @@ def test_all_empty_arrays_with_supported_content_are_invalid():
     assert result.response_schema_validation_passed is False
     assert result.citation_validation_passed is False
     assert result.schema_validation_issues
+    assert result.schema_validation_issues[0].issue == "supported_content_with_no_semantic_items"
+
+
+def test_mechanism_relation_short_label_is_valid():
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["mechanisms"][0]["relation"] = "enables issuance"
+
+    adapted = adapt_provider_section_payload(payload, evidence_registry=build_evidence_registry(_chunk()), chunk=_chunk())
+
+    assert adapted["mechanisms"][0]["relation"] == "enables issuance"
+
+
+def test_overlong_mechanism_relation_reports_length_without_content():
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["mechanisms"][0]["relation"] = "x" * 81
+    client = FakeOpenAIClient([json.dumps(payload)])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True, max_attempts=1)
+
+    assert not result.passed
+    assert result.failure_category == "response_schema"
+    issue = next(item for item in result.schema_validation_issues if item.path == "mechanisms.0.relation")
+    assert issue.issue == "string too long"
+    assert issue.expected_type == "string length within configured maximum"
+    assert issue.received_type == "string length 81"
+    assert "x" not in issue.received_type
 
 
 def test_mixed_title_plus_substantive_pages_is_content_bearing():
@@ -680,15 +712,13 @@ def test_mixed_title_plus_substantive_pages_is_content_bearing():
 
 
 def test_title_page_metadata_does_not_suppress_later_pages():
-    from sagebrief.chunking import build_semantic_page_chunks
-
     pages = [
         PageText(page=1, text="Stablecoin briefing\nTitle page", char_count=len("Stablecoin briefing\nTitle page")),
         PageText(page=2, text=_pages()[0].text, char_count=len(_pages()[0].text)),
         PageText(page=3, text=_pages()[1].text, char_count=len(_pages()[1].text)),
     ]
 
-    chunks = build_semantic_page_chunks(pages)
+    chunks = build_provider_semantic_chunks(pages)
 
     assert [page.page for page in pages] == [1, 2, 3]
     assert chunks[0].pages == [2, 3]
@@ -696,9 +726,7 @@ def test_title_page_metadata_does_not_suppress_later_pages():
     assert "[[page 2]]" in chunks[0].text
 
 
-def test_successful_page_four_chunk_identity_remains_second_semantic_unit():
-    from sagebrief.chunking import build_semantic_page_chunks
-
+def test_successful_page_four_chunk_identity_remains_third_semantic_unit():
     title = "Stablecoin briefing\nTitle page"
     page_two = _pages()[0].text * 10
     page_three = _pages()[1].text * 10
@@ -710,12 +738,52 @@ def test_successful_page_four_chunk_identity_remains_second_semantic_unit():
         PageText(page=4, text=page_four, char_count=len(page_four)),
     ]
 
-    chunks = build_semantic_page_chunks(pages)
+    chunks = build_provider_semantic_chunks(pages)
 
     assert chunks[0].id == "chunk_001"
-    assert chunks[0].pages == [2, 3]
+    assert chunks[0].pages == [2]
     assert chunks[1].id == "chunk_002"
-    assert chunks[1].pages == [4]
+    assert chunks[1].pages == [3]
+    assert chunks[2].id == "chunk_003"
+    assert chunks[2].pages == [4]
+
+
+def test_short_pdf_capacity_plan_splits_pages_two_three_and_four():
+    from sagebrief.pipeline import extract_path_to_pipeline
+
+    result = extract_path_to_pipeline("demo_docs/WPRC SG -2026-JUL-14- - Stablecoins (1).pdf")
+
+    assert [page.page for page in result.document.pages] == [1, 2, 3, 4]
+    assert [chunk.pages for chunk in result.chunks] == [[2], [3], [4]]
+    estimates = [provider_request_estimate(chunk) for chunk in result.chunks]
+    assert all(estimate.registry_token_estimate <= MAX_PROVIDER_REGISTRY_TOKENS for estimate in estimates)
+    assert all(estimate.evidence_passage_count <= MAX_PROVIDER_EVIDENCE_PASSAGES for estimate in estimates)
+
+
+def test_combined_pages_two_three_exceed_capacity_but_individual_pages_fit():
+    from sagebrief.chunking import build_page_chunks
+
+    pages = _capacity_pages()
+    page_two = build_page_chunks([pages[1]])[0]
+    page_three = build_page_chunks([pages[2]])[0]
+    combined = build_page_chunks([pages[1], pages[2]])[0]
+
+    assert provider_request_estimate(page_two).within_budget
+    assert provider_request_estimate(page_three).within_budget
+    assert not provider_request_estimate(combined).within_budget
+
+
+def test_single_oversized_page_is_deterministically_subdivided():
+    text = " ".join(f"Sentence {index} describes stablecoin reserves and redemption mechanics." for index in range(140))
+    page = PageText(page=2, text=text, char_count=len(text))
+
+    first = build_provider_semantic_chunks([page])
+    second = build_provider_semantic_chunks([page])
+
+    assert len(first) > 1
+    assert [chunk.id for chunk in first] == [chunk.id for chunk in second]
+    assert all(chunk.pages == [2] for chunk in first)
+    assert all(provider_request_estimate(chunk).within_budget for chunk in first)
 
 
 def test_page_coverage_includes_metadata_only_pages(fixtures_dir):
@@ -1053,6 +1121,116 @@ def test_json_mode_is_sent_on_automatic_schema_retry():
     ]
 
 
+def test_retries_disabled_makes_one_request_for_schema_failure():
+    client = FakeOpenAIClient([json.dumps({"chunk_id": "chunk_001"})])
+
+    result = extract_section(client, "model", _chunk(), _pages(), json_mode=True, max_attempts=1)
+
+    assert not result.passed
+    assert result.failure_category == "response_schema"
+    assert len(client.calls) == 1
+    assert result.automatic_retry_count == 0
+
+
+def test_pipeline_passes_retries_zero_as_one_attempt_per_chunk():
+    seen_max_attempts = []
+
+    def mapper(chunks, pages, settings, **kwargs):
+        seen_max_attempts.append(kwargs["max_attempts"])
+        return [
+            ExtractionJobResult(
+                chunk_id=chunk.id,
+                extract=None,
+                error="response schema validation failed",
+                failure_category="response_schema",
+            )
+            for chunk in chunks
+        ]
+
+    chunks = [_chunk("chunk_001"), _chunk("chunk_002")]
+    result = run_doubleword_analysis(
+        document=_document(),
+        chunks=chunks,
+        document_hash="hash-a",
+        settings=_settings(),
+        max_attempts=1,
+        mapper=mapper,
+    )
+
+    assert seen_max_attempts == [1]
+    assert result.processed_chunk_count == 0
+    assert result.required_chunk_count == 2
+
+
+def test_pipeline_stop_on_first_failure_submits_only_first_failed_chunk():
+    seen_chunks = []
+
+    def mapper(chunks, pages, settings, **kwargs):
+        assert kwargs["stop_on_first_failure"] is True
+        for chunk in chunks:
+            seen_chunks.append(chunk.id)
+            return [
+                ExtractionJobResult(
+                    chunk_id=chunk.id,
+                    extract=None,
+                    error="response schema validation failed",
+                    failure_category="response_schema",
+                )
+            ]
+        return []
+
+    result = run_doubleword_analysis(
+        document=_document(),
+        chunks=[_chunk("chunk_001"), _chunk("chunk_002"), _chunk("chunk_003")],
+        document_hash="hash-a",
+        settings=_settings(),
+        max_attempts=1,
+        stop_on_first_failure=True,
+        mapper=mapper,
+    )
+
+    assert seen_chunks == ["chunk_001"]
+    assert [item.chunk_id for item in result.map_results] == ["chunk_001"]
+    assert not result.ready_for_synthesis
+
+
+def test_app_controlled_verification_uses_zero_automatic_retries(monkeypatch):
+    import app
+
+    fake_st = FakeStreamlit()
+    monkeypatch.setattr(app, "st", fake_st)
+    captured = {}
+
+    extract = SectionExtract.model_validate(_valid_payload(chunk_id="chunk_001"))
+    merged = merge_section_extracts([extract], prompt_version="v1", model="m", document_hash="h")
+    analysis_result = AnalysisPipelineResult(
+        cache_key="analysis-cache",
+        map_results=[
+            ExtractionJobResult(
+                chunk_id="chunk_001",
+                extract=extract,
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            )
+        ],
+        merged=merged,
+        required_chunk_count=1,
+    )
+
+    def fake_run_doubleword_analysis(**kwargs):
+        captured.update(kwargs)
+        return analysis_result
+
+    monkeypatch.setattr(app, "run_doubleword_analysis", fake_run_doubleword_analysis)
+    fake_st.session_state = {"document_hash": "h", "section_map_results": []}
+
+    app._run_analysis(_document(), [_chunk()], _settings())
+
+    assert captured["max_attempts"] == 1
+    assert captured["stop_on_first_failure"] is True
+    assert app.APP_SECTION_EXTRACTION_AUTOMATIC_RETRIES == 0
+
+
 def test_store_analysis_state_marks_partial_failure_until_all_chunks_pass():
     chunks = [_chunk("chunk_001"), _chunk("chunk_002")]
 
@@ -1085,6 +1263,43 @@ def test_store_analysis_state_marks_partial_failure_until_all_chunks_pass():
     assert session_state["analysis_status"] == "partial_failure"
     assert result.processed_chunk_count == 1
     assert not result.ready_for_synthesis
+
+
+def test_readiness_requires_all_three_semantic_chunks():
+    extracts = [
+        SectionExtract.model_validate(_valid_payload(chunk_id="chunk_001", pages=[2])),
+        SectionExtract.model_validate(_valid_payload(chunk_id="chunk_002", pages=[3])),
+    ]
+    merged = merge_section_extracts(extracts, prompt_version="v1", model="m", document_hash="h")
+    result = AnalysisPipelineResult(
+        cache_key="cache",
+        map_results=[
+            ExtractionJobResult(
+                chunk_id="chunk_001",
+                extract=extracts[0],
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            ),
+            ExtractionJobResult(
+                chunk_id="chunk_002",
+                extract=extracts[1],
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            ),
+            ExtractionJobResult(
+                chunk_id="chunk_003",
+                extract=None,
+                error="not run",
+                failure_category="response_schema",
+            ),
+        ],
+        merged=merged,
+        required_chunk_count=3,
+    )
+
+    assert result.processed_chunk_count == 2
+    assert not result.ready_for_synthesis
+    assert result.analysis_status == "partial_failure"
 
 
 def test_partial_failure_warning_presentation_copy():
@@ -1284,6 +1499,12 @@ class FakeStreamlit:
     def write(self, value):
         self.writes.append(str(value))
 
+    def columns(self, count):
+        return [self for _ in range(count)]
+
+    def metric(self, label, value):
+        self.writes.append(f"{label}: {value}")
+
     def empty(self):
         return self
 
@@ -1340,6 +1561,23 @@ def _pages() -> list[PageText]:
     return [
         PageText(page=1, text=page_one, char_count=len(page_one)),
         PageText(page=2, text=page_two, char_count=len(page_two)),
+    ]
+
+
+def _capacity_pages() -> list[PageText]:
+    title = "Stablecoin briefing\nTitle page"
+    page_two = " ".join(
+        f"Issuer sentence {index} describes reserves, redemption, stablecoin claims, and stakeholder risks."
+        for index in range(26)
+    )
+    page_three = " ".join(
+        f"Custodian sentence {index} describes tokens, market makers, failures, assumptions, and liquidity."
+        for index in range(46)
+    )
+    return [
+        PageText(page=1, text=title, char_count=len(title)),
+        PageText(page=2, text=page_two, char_count=len(page_two)),
+        PageText(page=3, text=page_three, char_count=len(page_three)),
     ]
 
 

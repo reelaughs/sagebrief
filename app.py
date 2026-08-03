@@ -43,6 +43,7 @@ from sagebrief.validation import BriefingValidationError, schema_path
 FIXTURE_PATH = ROOT / "tests" / "fixtures" / "valid_briefing.json"
 MINIMAL_PDF_PATH = ROOT / "tests" / "fixtures" / "minimal.pdf"
 ANALYSIS_STATE_VERSION = "stage3_transport_runtime_fix_v1"
+APP_SECTION_EXTRACTION_AUTOMATIC_RETRIES = 0
 
 
 def main() -> None:
@@ -248,6 +249,8 @@ def _run_analysis(extracted_document, document_chunks: list, settings: Settings,
             document_hash=st.session_state.get("document_hash") or "",
             settings=settings,
             json_mode=True,
+            max_attempts=APP_SECTION_EXTRACTION_AUTOMATIC_RETRIES + 1,
+            stop_on_first_failure=True,
             existing_results=st.session_state.get("section_map_results") or [],
             retry_chunk_ids=retry_chunk_ids,
             progress_callback=update_progress,
@@ -257,6 +260,8 @@ def _run_analysis(extracted_document, document_chunks: list, settings: Settings,
         progress.empty()
         _render_analysis_summary()
         _render_section_review()
+        if _analysis_ready_for_synthesis():
+            _render_synthesis_controls(extracted_document, settings)
     except Exception as exc:
         progress.empty()
         st.session_state["analysis_error"] = sanitize_provider_error(exc)

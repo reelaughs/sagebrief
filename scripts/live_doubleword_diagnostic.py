@@ -24,7 +24,7 @@ SHORT_PDF = ROOT / "demo_docs" / "WPRC SG -2026-JUL-14- - Stablecoins (1).pdf"
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run sanitized live Doubleword diagnostics.")
-    parser.add_argument("--chunk-id", choices=["chunk_001", "chunk_002"], help="Submit only one chunk.")
+    parser.add_argument("--chunk-id", help="Submit only one chunk by current deterministic chunk id.")
     parser.add_argument("--pages", help="Submit exactly these comma-separated PDF pages as one diagnostic chunk.")
     args = parser.parse_args()
     if args.chunk_id and args.pages:
@@ -47,7 +47,7 @@ def main() -> int:
             raise ValueError("requested pages did not form exactly one diagnostic chunk")
         chunk_sequence = chunks
     else:
-        chunk_ids = (args.chunk_id,) if args.chunk_id else ("chunk_002", "chunk_001")
+        chunk_ids = (args.chunk_id,) if args.chunk_id else tuple(chunks_by_id)
         chunk_sequence = [chunks_by_id[chunk_id] for chunk_id in chunk_ids]
     passed_chunks = 0
     for chunk in chunk_sequence:

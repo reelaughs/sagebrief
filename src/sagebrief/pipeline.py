@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
 
-from .chunking import build_semantic_page_chunks
 from .config import Settings
 from .integrations.doubleword import (
     SECTION_EXTRACT_PROMPT_VERSION,
@@ -16,6 +15,7 @@ from .integrations.doubleword import (
 from .merge import merge_section_extracts
 from .models import Briefing, ExtractedDocument, MergedSectionAnalysis, TextChunk
 from .pdf import extract_pdf_pages
+from .semantic_chunking import build_provider_semantic_chunks
 from .validation import load_json, validate_briefing_payload
 
 
@@ -68,14 +68,14 @@ class AnalysisPipelineResult:
 
 def extract_and_chunk_pdf(path: str | Path) -> tuple[ExtractedDocument, list[TextChunk]]:
     extracted = extract_pdf_pages(path)
-    return extracted, build_semantic_page_chunks(extracted.pages)
+    return extracted, build_provider_semantic_chunks(extracted.pages)
 
 
 def extract_upload_to_pipeline(data: bytes, *, filename: str) -> ExtractionPipelineResult:
     extracted = extract_pdf_pages(data, filename=filename)
     return ExtractionPipelineResult(
         document=extracted,
-        chunks=build_semantic_page_chunks(extracted.pages),
+        chunks=build_provider_semantic_chunks(extracted.pages),
         document_hash=document_bytes_hash(data),
     )
 
@@ -117,6 +117,7 @@ def run_doubleword_analysis(
     existing_results: list[ExtractionJobResult] | None = None,
     retry_chunk_ids: set[str] | None = None,
     max_attempts: int = 2,
+    stop_on_first_failure: bool = False,
     progress_callback: Callable[[int, int, str], None] | None = None,
     mapper: Callable[..., list[ExtractionJobResult]] = map_sections_through_doubleword,
 ) -> AnalysisPipelineResult:
@@ -128,6 +129,7 @@ def run_doubleword_analysis(
         json_mode=json_mode,
         retry_chunk_ids=retry_chunk_ids,
         max_attempts=max_attempts,
+        stop_on_first_failure=stop_on_first_failure,
         progress_callback=progress_callback,
     )
     map_results = _merge_retry_results(existing_results or [], new_results, retry_chunk_ids)
