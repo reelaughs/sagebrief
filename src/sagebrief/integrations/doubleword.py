@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
-import random
+import multiprocessing
 import re
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Callable, Literal
+from uuid import uuid4
 
 import httpx
 from openai import APIConnectionError, APITimeoutError, BadRequestError, OpenAI
@@ -22,8 +24,8 @@ from .aiand import ModelUnavailableError, ProviderConfigError
 
 SECTION_EXTRACT_PROMPT_VERSION = "stablecoin_section_extract_v1"
 SECTION_EXTRACT_MAX_TOKENS = 5000
-TRANSPORT_RETRY_COUNT = 2
-TRANSPORT_RETRY_BASE_SECONDS = 0.5
+TRANSPORT_RETRY_COUNT = 0
+ATTEMPT_LOG_PATH = Path("logs") / "doubleword_attempts.jsonl"
 
 SECTION_LIST_FIELDS = (
     "actors",
@@ -118,6 +120,7 @@ class TokenUsage:
 class StructuralDiagnostic:
     failure_stage: Literal[
         "transport",
+        "provider_deadline_exceeded",
         "json_parse",
         "schema",
         "citation",
@@ -145,6 +148,39 @@ class ChatCompletionPayload:
     content: str
     finish_reason: str | None
     token_usage: TokenUsage | None = None
+    provider_request_id: str | None = None
+
+
+@dataclass(frozen=True)
+class DoublewordTransportConfig:
+    api_key: str
+    base_url: str
+    timeout_seconds: int
+
+
+@dataclass(frozen=True)
+class ProviderAttemptRecord:
+    attempt_id: str
+    document_hash: str
+    chunk_id: str
+    pages: tuple[int, ...]
+    call_type: Literal["initial", "automatic_validation_retry", "corrective_abstention_retry"]
+    started_at: str
+    configured_deadline_seconds: int | None
+    terminal_status: str = "started"
+    completed_at: str | None = None
+    elapsed_seconds: float | None = None
+    sanitized_error_code: str | None = None
+    provider_request_id: str | None = None
+    extraction_contract_version: str = SECTION_EXTRACT_PROMPT_VERSION
+
+
+class ProviderDeadlineExceeded(RuntimeError):
+    pass
+
+
+class ProviderTransportError(RuntimeError):
+    pass
 
 
 PROVIDER_MODEL_CONFIG = ConfigDict(extra="forbid")
@@ -294,6 +330,7 @@ class ExtractionJobResult:
     structural_diagnostic: StructuralDiagnostic | None = None
     citation_failures: tuple[CitationGroundingDiagnostic, ...] = ()
     task: str = "section_extract"
+    attempt_records: tuple[ProviderAttemptRecord, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -313,7 +350,13 @@ def response_schema_status(result: object) -> Literal["passed", "failed", "not r
     if bool(getattr(result, "response_schema_validation_passed", False)):
         return "passed"
     category = getattr(result, "failure_category", None)
-    if category in {"internal_application_error", "transport", "truncated_completion", "json_parse"}:
+    if category in {
+        "internal_application_error",
+        "transport",
+        "provider_deadline_exceeded",
+        "truncated_completion",
+        "json_parse",
+    }:
         return "not run"
     return "failed"
 
@@ -325,6 +368,7 @@ def citation_validation_status(result: object) -> Literal["passed", "failed", "n
     if category in {
         "internal_application_error",
         "transport",
+        "provider_deadline_exceeded",
         "truncated_completion",
         "json_parse",
         "response_schema",
@@ -361,8 +405,26 @@ def doubleword_client_from_env(settings: Settings) -> OpenAI:
     return OpenAI(
         api_key=settings.doubleword_api_key,
         base_url=settings.doubleword_base_url,
-        timeout=settings.request_timeout_seconds,
+        timeout=_httpx_timeout(settings.request_timeout_seconds),
+        max_retries=0,
     )
+
+
+def doubleword_transport_config_from_env(settings: Settings) -> DoublewordTransportConfig:
+    if not settings.doubleword_api_key:
+        raise ProviderConfigError("DOUBLEWORD_API_KEY is required.")
+    if not settings.doubleword_base_url:
+        raise ProviderConfigError("DOUBLEWORD_BASE_URL is required.")
+    return DoublewordTransportConfig(
+        api_key=settings.doubleword_api_key,
+        base_url=settings.doubleword_base_url,
+        timeout_seconds=settings.request_timeout_seconds,
+    )
+
+
+def _httpx_timeout(seconds: int) -> httpx.Timeout:
+    bounded = max(1, int(seconds))
+    return httpx.Timeout(timeout=bounded, connect=min(10, bounded), read=bounded, write=bounded, pool=min(10, bounded))
 
 
 def confirm_doubleword_model(settings: Settings) -> tuple[bool, list[str], str | None]:
@@ -388,6 +450,8 @@ def smoke_doubleword_json_mode(settings: Settings) -> bool:
         ],
         response_format={"type": "json_object"},
         max_tokens=16,
+        deadline_seconds=settings.request_timeout_seconds,
+        transport_config=doubleword_transport_config_from_env(settings),
     )
     return bool(json.loads(payload.content).get("ok"))
 
@@ -403,6 +467,8 @@ def smoke_doubleword_strict_json_prompt(settings: Settings) -> bool:
         ],
         response_format=None,
         max_tokens=16,
+        deadline_seconds=settings.request_timeout_seconds,
+        transport_config=doubleword_transport_config_from_env(settings),
     )
     return bool(json.loads(payload.content).get("ok"))
 
@@ -412,24 +478,26 @@ def map_sections_through_doubleword(
     pages: list[PageText],
     settings: Settings,
     *,
+    document_hash: str = "",
     json_mode: bool,
     max_attempts: int = 2,
     stop_on_first_failure: bool = False,
     allow_abstention_retry: bool = False,
     retry_chunk_ids: set[str] | None = None,
-    progress_callback: Callable[[int, int, str], None] | None = None,
+    progress_callback: Callable[[int, int, str, str], None] | None = None,
 ) -> list[ExtractionJobResult]:
     client = doubleword_client_from_env(settings)
+    transport_config = doubleword_transport_config_from_env(settings) if isinstance(client, OpenAI) else None
     max_workers = max(1, min(settings.max_parallel_extractions, 4))
     selected_chunks = [chunk for chunk in chunks if retry_chunk_ids is None or chunk.id in retry_chunk_ids]
+    selected_by_id = {chunk.id: chunk for chunk in selected_chunks}
     results: list[ExtractionJobResult] = []
     completed = 0
 
     if stop_on_first_failure:
-        for chunk in selected_chunks:
-            completed += 1
-            if progress_callback is not None:
-                progress_callback(completed, len(selected_chunks), chunk.id)
+        for index, chunk in enumerate(selected_chunks, start=1):
+            _emit_progress(progress_callback, index, len(selected_chunks), chunk.id, "starting")
+            _emit_progress(progress_callback, index, len(selected_chunks), chunk.id, "waiting")
             try:
                 result = extract_section(
                     client,
@@ -439,8 +507,19 @@ def map_sections_through_doubleword(
                     json_mode=json_mode,
                     max_attempts=max_attempts,
                     allow_abstention_retry=allow_abstention_retry,
+                    deadline_seconds=settings.request_timeout_seconds,
+                    transport_config=transport_config,
+                    document_hash=document_hash,
                 )
-            except (APIConnectionError, APITimeoutError, httpx.TransportError) as exc:
+            except ProviderDeadlineExceeded as exc:
+                result = _transport_failure_result(
+                    chunk=chunk,
+                    category="provider_deadline_exceeded",
+                    stage="provider_deadline_exceeded",
+                    error=sanitize_provider_error(exc),
+                    json_mode=json_mode,
+                )
+            except (ProviderTransportError, APIConnectionError, APITimeoutError, httpx.TransportError) as exc:
                 result = ExtractionJobResult(
                     chunk_id=chunk.id,
                     extract=None,
@@ -465,6 +544,14 @@ def map_sections_through_doubleword(
                     ),
                 )
             results.append(result)
+            completed += 1
+            _emit_progress(
+                progress_callback,
+                completed,
+                len(selected_chunks),
+                chunk.id,
+                "passed" if result.passed else "failed",
+            )
             if not result.passed:
                 break
         return results
@@ -480,17 +567,37 @@ def map_sections_through_doubleword(
                 json_mode=json_mode,
                 max_attempts=max_attempts,
                 allow_abstention_retry=allow_abstention_retry,
+                deadline_seconds=settings.request_timeout_seconds,
+                transport_config=transport_config,
+                document_hash=document_hash,
             ): chunk.id
             for chunk in selected_chunks
         }
         for future in as_completed(futures):
             chunk_id = futures[future]
             completed += 1
-            if progress_callback is not None:
-                progress_callback(completed, len(selected_chunks), chunk_id)
             try:
-                results.append(future.result())
-            except (APIConnectionError, APITimeoutError, httpx.TransportError) as exc:
+                result = future.result()
+                results.append(result)
+                _emit_progress(
+                    progress_callback,
+                    completed,
+                    len(selected_chunks),
+                    chunk_id,
+                    "passed" if result.passed else "failed",
+                )
+            except ProviderDeadlineExceeded as exc:
+                results.append(
+                    _transport_failure_result(
+                        chunk=selected_by_id[chunk_id],
+                        category="provider_deadline_exceeded",
+                        stage="provider_deadline_exceeded",
+                        error=sanitize_provider_error(exc),
+                        json_mode=json_mode,
+                    )
+                )
+                _emit_progress(progress_callback, completed, len(selected_chunks), chunk_id, "failed")
+            except (ProviderTransportError, APIConnectionError, APITimeoutError, httpx.TransportError) as exc:
                 results.append(
                     ExtractionJobResult(
                         chunk_id=chunk_id,
@@ -504,6 +611,7 @@ def map_sections_through_doubleword(
                         ),
                     )
                 )
+                _emit_progress(progress_callback, completed, len(selected_chunks), chunk_id, "failed")
             except Exception as exc:
                 results.append(
                     ExtractionJobResult(
@@ -518,6 +626,7 @@ def map_sections_through_doubleword(
                         ),
                     )
                 )
+                _emit_progress(progress_callback, completed, len(selected_chunks), chunk_id, "failed")
     chunk_order = {chunk.id: index for index, chunk in enumerate(chunks)}
     return sorted(results, key=lambda result: chunk_order.get(result.chunk_id, 999_999))
 
@@ -531,6 +640,9 @@ def extract_section(
     json_mode: bool,
     max_attempts: int = 2,
     allow_abstention_retry: bool = False,
+    deadline_seconds: int | None = None,
+    transport_config: DoublewordTransportConfig | None = None,
+    document_hash: str = "",
 ) -> ExtractionJobResult:
     evidence_registry = build_evidence_registry(chunk)
     messages = build_section_extract_messages(
@@ -547,6 +659,10 @@ def extract_section(
         max_attempts=max_attempts,
         evidence_registry=evidence_registry,
         messages=messages,
+        deadline_seconds=deadline_seconds,
+        transport_config=transport_config,
+        document_hash=document_hash,
+        call_type="initial",
     )
     if allow_abstention_retry and should_retry_suspicious_abstention(result, chunk, evidence_registry):
         corrective_messages = build_section_extract_messages(
@@ -564,12 +680,17 @@ def extract_section(
             max_attempts=1,
             evidence_registry=evidence_registry,
             messages=corrective_messages,
+            deadline_seconds=deadline_seconds,
+            transport_config=transport_config,
+            document_hash=document_hash,
+            call_type="corrective_abstention_retry",
         )
         if corrective.passed:
             return replace(
                 corrective,
                 initial_call_count=result.initial_call_count,
                 corrective_abstention_retry_count=1,
+                attempt_records=(*result.attempt_records, *corrective.attempt_records),
             )
         if should_retry_suspicious_abstention(corrective, chunk, evidence_registry):
             return replace(
@@ -578,11 +699,13 @@ def extract_section(
                 failure_category="persistent_suspicious_empty_extraction",
                 initial_call_count=result.initial_call_count,
                 corrective_abstention_retry_count=1,
+                attempt_records=(*result.attempt_records, *corrective.attempt_records),
             )
         return replace(
             corrective,
             initial_call_count=result.initial_call_count,
             corrective_abstention_retry_count=1,
+            attempt_records=(*result.attempt_records, *corrective.attempt_records),
         )
     return result
 
@@ -597,9 +720,21 @@ def _extract_section_attempts(
     max_attempts: int,
     evidence_registry: list[EvidencePassage],
     messages: list[dict[str, str]],
+    deadline_seconds: int | None,
+    transport_config: DoublewordTransportConfig | None,
+    document_hash: str,
+    call_type: Literal["initial", "corrective_abstention_retry"],
 ) -> ExtractionJobResult:
 
+    attempt_records: list[ProviderAttemptRecord] = []
     for attempt in range(max(1, max_attempts)):
+        attempt_record = _start_attempt_record(
+            document_hash=document_hash,
+            chunk=chunk,
+            call_type=call_type if attempt == 0 else "automatic_validation_retry",
+            deadline_seconds=deadline_seconds,
+        )
+        _write_attempt_event(attempt_record)
         raw_data: dict[str, Any] | None = None
         data: dict[str, Any] | None = None
         completion: ChatCompletionPayload | None = None
@@ -610,7 +745,16 @@ def _extract_section_attempts(
                 messages=messages,
                 response_format={"type": "json_object"} if json_mode else None,
                 max_tokens=SECTION_EXTRACT_MAX_TOKENS,
+                deadline_seconds=deadline_seconds,
+                transport_config=transport_config,
             )
+            attempt_record = _complete_attempt_record(
+                attempt_record,
+                terminal_status="completed",
+                provider_request_id=completion.provider_request_id,
+            )
+            _write_attempt_event(attempt_record)
+            attempt_records.append(attempt_record)
             if completion.finish_reason == "length":
                 diagnostic = StructuralDiagnostic(
                     failure_stage="transport",
@@ -628,6 +772,7 @@ def _extract_section_attempts(
                     automatic_retry_count=attempt,
                     failure_category="truncated_completion",
                     structural_diagnostic=diagnostic,
+                    attempt_records=tuple(attempt_records),
                 )
             raw_data = parse_provider_json_object(completion.content)
             data = adapt_provider_section_payload(raw_data, evidence_registry=evidence_registry, chunk=chunk)
@@ -662,6 +807,7 @@ def _extract_section_attempts(
                     citation_validation_passed=True,
                     failure_category="suspicious_empty_extraction",
                     structural_diagnostic=suspicious_diagnostic,
+                    attempt_records=tuple(attempt_records),
                 )
             return ExtractionJobResult(
                 chunk_id=chunk.id,
@@ -670,6 +816,53 @@ def _extract_section_attempts(
                 response_schema_validation_passed=True,
                 citation_validation_passed=True,
                 structural_diagnostic=diagnostic,
+                attempt_records=tuple(attempt_records),
+            )
+        except ProviderDeadlineExceeded as exc:
+            failed_record = _complete_attempt_record(
+                attempt_record,
+                terminal_status="deadline_exceeded",
+                sanitized_error_code="provider_deadline_exceeded",
+            )
+            _write_attempt_event(failed_record)
+            attempt_records.append(failed_record)
+            return ExtractionJobResult(
+                chunk_id=chunk.id,
+                extract=None,
+                error=sanitize_provider_error(exc),
+                initial_call_count=1,
+                automatic_retry_count=attempt,
+                failure_category="provider_deadline_exceeded",
+                structural_diagnostic=StructuralDiagnostic(
+                    failure_stage="provider_deadline_exceeded",
+                    json_mode_requested=json_mode,
+                    error=sanitize_provider_error(exc),
+                    evidence_registry_size_by_page=evidence_registry_counts(evidence_registry),
+                ),
+                attempt_records=tuple(attempt_records),
+            )
+        except (ProviderTransportError, APIConnectionError, APITimeoutError, httpx.TransportError) as exc:
+            failed_record = _complete_attempt_record(
+                attempt_record,
+                terminal_status="transport_failed",
+                sanitized_error_code=type(exc).__name__,
+            )
+            _write_attempt_event(failed_record)
+            attempt_records.append(failed_record)
+            return ExtractionJobResult(
+                chunk_id=chunk.id,
+                extract=None,
+                error=sanitize_provider_error(exc),
+                initial_call_count=1,
+                automatic_retry_count=attempt,
+                failure_category="transport",
+                structural_diagnostic=StructuralDiagnostic(
+                    failure_stage="transport",
+                    json_mode_requested=json_mode,
+                    error=sanitize_provider_error(exc),
+                    evidence_registry_size_by_page=evidence_registry_counts(evidence_registry),
+                ),
+                attempt_records=tuple(attempt_records),
             )
         except json.JSONDecodeError as exc:
             diagnostic = StructuralDiagnostic(
@@ -687,6 +880,7 @@ def _extract_section_attempts(
                 automatic_retry_count=attempt,
                 failure_category="json_parse",
                 structural_diagnostic=diagnostic,
+                attempt_records=tuple(attempt_records),
             )
         except ValidationError as exc:
             schema_issues = _schema_validation_issues(exc)
@@ -714,6 +908,7 @@ def _extract_section_attempts(
                 failure_category="response_schema",
                 schema_validation_issues=schema_issues,
                 structural_diagnostic=diagnostic,
+                attempt_records=tuple(attempt_records),
             )
         except ProviderEvidenceResolutionError as exc:
             diagnostic = structural_diagnostic(
@@ -741,6 +936,7 @@ def _extract_section_attempts(
                 citation_validation_passed=False,
                 failure_category="response_schema",
                 structural_diagnostic=diagnostic,
+                attempt_records=tuple(attempt_records),
             )
         except SectionExtractValidationError as exc:
             diagnostic = structural_diagnostic(
@@ -771,19 +967,30 @@ def _extract_section_attempts(
                 failure_category="citation_validation",
                 structural_diagnostic=diagnostic,
                 citation_failures=exc.failures,
+                attempt_records=tuple(attempt_records),
             )
         except BadRequestError:
-            if json_mode:
-                return extract_section(
-                    client,
-                    model,
-                    chunk,
-                    pages,
-                    json_mode=False,
-                    max_attempts=max_attempts,
-                    allow_abstention_retry=False,
-                )
-            raise
+            failed_record = _complete_attempt_record(
+                attempt_record,
+                terminal_status="provider_rejected_request",
+                sanitized_error_code="BadRequestError",
+            )
+            _write_attempt_event(failed_record)
+            attempt_records.append(failed_record)
+            return ExtractionJobResult(
+                chunk_id=chunk.id,
+                extract=None,
+                error="provider rejected request",
+                automatic_retry_count=attempt,
+                failure_category="transport",
+                structural_diagnostic=StructuralDiagnostic(
+                    failure_stage="transport",
+                    json_mode_requested=json_mode,
+                    error="provider rejected request",
+                    evidence_registry_size_by_page=evidence_registry_counts(evidence_registry),
+                ),
+                attempt_records=tuple(attempt_records),
+            )
 
     raise ValueError("unreachable extraction retry state")
 
@@ -1430,6 +1637,8 @@ def _chat_completion_content(
     messages: list[dict[str, str]],
     response_format: dict[str, str] | None,
     max_tokens: int,
+    deadline_seconds: int | None = None,
+    transport_config: DoublewordTransportConfig | None = None,
 ) -> ChatCompletionPayload:
     kwargs = {
         "model": model,
@@ -1439,25 +1648,209 @@ def _chat_completion_content(
     }
     if response_format is not None:
         kwargs["response_format"] = response_format
-    response = _create_chat_completion_with_transport_retries(client, kwargs)
+    if transport_config is not None and deadline_seconds is not None:
+        return _create_chat_completion_with_process_deadline(
+            transport_config=transport_config,
+            kwargs=kwargs,
+            deadline_seconds=deadline_seconds,
+        )
+    response = client.chat.completions.create(**kwargs)
+    return _payload_from_response(response)
+
+
+def _payload_from_response(response: object, *, provider_request_id: str | None = None) -> ChatCompletionPayload:
     choice = response.choices[0]
     return ChatCompletionPayload(
         content=choice.message.content or "",
         finish_reason=getattr(choice, "finish_reason", None),
         token_usage=_token_usage_from_response(response),
+        provider_request_id=provider_request_id or getattr(response, "_request_id", None),
     )
 
 
-def _create_chat_completion_with_transport_retries(client: OpenAI, kwargs: dict) -> object:
-    for attempt in range(TRANSPORT_RETRY_COUNT + 1):
-        try:
-            return client.chat.completions.create(**kwargs)
-        except (APIConnectionError, APITimeoutError, httpx.TransportError):
-            if attempt >= TRANSPORT_RETRY_COUNT:
-                raise
-            delay = TRANSPORT_RETRY_BASE_SECONDS * (2**attempt) + random.uniform(0, 0.2)
-            time.sleep(delay)
-    raise RuntimeError("unreachable transport retry state")
+def _create_chat_completion_with_process_deadline(
+    *,
+    transport_config: DoublewordTransportConfig,
+    kwargs: dict,
+    deadline_seconds: int,
+) -> ChatCompletionPayload:
+    ctx = _process_context()
+    queue = ctx.Queue(maxsize=1)
+    process = ctx.Process(
+        target=_isolated_chat_completion_worker,
+        args=(
+            queue,
+            {
+                "api_key": transport_config.api_key,
+                "base_url": transport_config.base_url,
+                "timeout_seconds": transport_config.timeout_seconds,
+            },
+            kwargs,
+        ),
+    )
+    process.start()
+    process.join(max(1, int(deadline_seconds)))
+    if process.is_alive():
+        process.terminate()
+        process.join(5)
+        if process.is_alive():
+            process.kill()
+            process.join(5)
+        raise ProviderDeadlineExceeded(
+            f"provider_deadline_exceeded after {int(deadline_seconds)} seconds"
+        )
+    if queue.empty():
+        raise ProviderTransportError("provider process exited without a completion payload")
+    result = queue.get()
+    if result.get("status") == "ok":
+        return ChatCompletionPayload(
+            content=result.get("content") or "",
+            finish_reason=result.get("finish_reason"),
+            token_usage=TokenUsage(
+                prompt_tokens=result.get("prompt_tokens"),
+                completion_tokens=result.get("completion_tokens"),
+                total_tokens=result.get("total_tokens"),
+            ),
+            provider_request_id=result.get("provider_request_id"),
+        )
+    raise ProviderTransportError(result.get("error") or "provider transport error")
+
+
+def _isolated_chat_completion_worker(queue: multiprocessing.Queue, config: dict[str, Any], kwargs: dict) -> None:
+    try:
+        client = OpenAI(
+            api_key=config["api_key"],
+            base_url=config["base_url"],
+            timeout=_httpx_timeout(int(config["timeout_seconds"])),
+            max_retries=0,
+        )
+        raw_response = client.chat.completions.with_raw_response.create(**kwargs)
+        provider_request_id = raw_response.headers.get("x-request-id")
+        response = raw_response.parse()
+        payload = _payload_from_response(response, provider_request_id=provider_request_id)
+        usage = payload.token_usage
+        queue.put(
+            {
+                "status": "ok",
+                "content": payload.content,
+                "finish_reason": payload.finish_reason,
+                "prompt_tokens": usage.prompt_tokens if usage else None,
+                "completion_tokens": usage.completion_tokens if usage else None,
+                "total_tokens": usage.total_tokens if usage else None,
+                "provider_request_id": payload.provider_request_id,
+            }
+        )
+    except Exception as exc:
+        queue.put({"status": "error", "error": sanitize_provider_error(exc)})
+
+
+def _process_context() -> multiprocessing.context.BaseContext:
+    return multiprocessing.get_context("spawn")
+
+
+def _start_attempt_record(
+    *,
+    document_hash: str,
+    chunk: TextChunk,
+    call_type: Literal["initial", "automatic_validation_retry", "corrective_abstention_retry"],
+    deadline_seconds: int | None,
+) -> ProviderAttemptRecord:
+    return ProviderAttemptRecord(
+        attempt_id=f"dw_{uuid4().hex[:12]}",
+        document_hash=document_hash,
+        chunk_id=chunk.id,
+        pages=tuple(chunk.pages),
+        call_type=call_type,
+        started_at=_utc_now(),
+        configured_deadline_seconds=deadline_seconds,
+    )
+
+
+def _complete_attempt_record(
+    record: ProviderAttemptRecord,
+    *,
+    terminal_status: str,
+    sanitized_error_code: str | None = None,
+    provider_request_id: str | None = None,
+) -> ProviderAttemptRecord:
+    completed_at = _utc_now()
+    elapsed = max(0.0, _parse_utc(completed_at) - _parse_utc(record.started_at))
+    return replace(
+        record,
+        terminal_status=terminal_status,
+        completed_at=completed_at,
+        elapsed_seconds=round(elapsed, 3),
+        sanitized_error_code=sanitized_error_code,
+        provider_request_id=provider_request_id,
+    )
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse_utc(value: str) -> float:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def _write_attempt_event(record: ProviderAttemptRecord) -> None:
+    try:
+        ATTEMPT_LOG_PATH.parent.mkdir(exist_ok=True)
+        with ATTEMPT_LOG_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(_attempt_record_payload(record), sort_keys=True) + "\n")
+    except OSError:
+        return
+
+
+def _attempt_record_payload(record: ProviderAttemptRecord) -> dict[str, Any]:
+    return {
+        "attempt_id": record.attempt_id,
+        "document_hash": record.document_hash,
+        "chunk_id": record.chunk_id,
+        "pages": list(record.pages),
+        "call_type": record.call_type,
+        "started_at": record.started_at,
+        "configured_deadline_seconds": record.configured_deadline_seconds,
+        "terminal_status": record.terminal_status,
+        "completed_at": record.completed_at,
+        "elapsed_seconds": record.elapsed_seconds,
+        "sanitized_error_code": record.sanitized_error_code,
+        "provider_request_id": record.provider_request_id,
+        "extraction_contract_version": record.extraction_contract_version,
+    }
+
+
+def _emit_progress(
+    callback: Callable[..., None] | None,
+    index: int,
+    total: int,
+    chunk_id: str,
+    state: Literal["starting", "waiting", "passed", "failed"],
+) -> None:
+    if callback is None:
+        return
+    callback(index, total, chunk_id, state)
+
+
+def _transport_failure_result(
+    *,
+    chunk: TextChunk,
+    category: str,
+    stage: Literal["transport", "provider_deadline_exceeded"],
+    error: str,
+    json_mode: bool,
+) -> ExtractionJobResult:
+    return ExtractionJobResult(
+        chunk_id=chunk.id,
+        extract=None,
+        error=error,
+        failure_category=category,
+        structural_diagnostic=StructuralDiagnostic(
+            failure_stage=stage,
+            json_mode_requested=json_mode,
+            error=error,
+        ),
+    )
 
 
 def _token_usage_from_response(response: object) -> TokenUsage | None:

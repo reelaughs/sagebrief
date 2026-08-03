@@ -378,15 +378,130 @@ def test_malformed_json_retries_once():
     assert len(client.calls) == 2
 
 
-def test_transport_connection_failure_retries_before_validation(monkeypatch):
-    monkeypatch.setattr(doubleword.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(doubleword.random, "uniform", lambda _low, _high: 0)
+def test_transport_connection_failure_does_not_retry_before_validation():
     client = FakeOpenAIClient([httpx.ConnectError("connect failed"), json.dumps(_provider_payload_from_canonical(_valid_payload()))])
 
     result = extract_section(client, "model", _chunk(), _pages(), json_mode=True, max_attempts=1)
 
+    assert not result.passed
+    assert result.failure_category == "transport"
+    assert result.initial_call_count == 1
+    assert result.automatic_retry_count == 0
+    assert len(client.calls) == 1
+    assert response_schema_status(result) == "not run"
+    assert citation_validation_status(result) == "not run"
+
+
+def test_doubleword_client_disables_sdk_retries_and_sets_timeout(monkeypatch):
+    captured = {}
+
+    class FakeOpenAIConstructor:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(doubleword, "OpenAI", FakeOpenAIConstructor)
+
+    client = doubleword.doubleword_client_from_env(_settings())
+
+    assert isinstance(client, FakeOpenAIConstructor)
+    assert captured["max_retries"] == 0
+    assert isinstance(captured["timeout"], httpx.Timeout)
+    assert captured["timeout"].read == _settings().request_timeout_seconds
+    assert captured["timeout"].connect <= _settings().request_timeout_seconds
+
+
+def test_configured_deadline_reaches_transport(monkeypatch):
+    captured = {}
+
+    def fake_deadline_call(*, transport_config, kwargs, deadline_seconds):
+        captured["transport_config"] = transport_config
+        captured["deadline_seconds"] = deadline_seconds
+        return doubleword.ChatCompletionPayload(
+            content=json.dumps(_provider_payload_from_canonical(_valid_payload())),
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(doubleword, "_create_chat_completion_with_process_deadline", fake_deadline_call)
+
+    result = extract_section(
+        FakeOpenAIClient([]),
+        "model",
+        _chunk(),
+        _pages(),
+        json_mode=True,
+        max_attempts=1,
+        deadline_seconds=17,
+        transport_config=doubleword.DoublewordTransportConfig("secret", "https://api.doubleword.ai/v1", 17),
+    )
+
     assert result.passed
-    assert len(client.calls) == 2
+    assert captured["deadline_seconds"] == 17
+    assert captured["transport_config"].timeout_seconds == 17
+
+
+def test_process_deadline_terminates_underlying_operation(monkeypatch):
+    process = FakeDeadlineProcess()
+
+    class FakeContext:
+        def Queue(self, maxsize=1):
+            return FakeDeadlineQueue()
+
+        def Process(self, target, args):
+            return process
+
+    monkeypatch.setattr(doubleword, "_process_context", lambda: FakeContext())
+
+    with pytest.raises(doubleword.ProviderDeadlineExceeded):
+        doubleword._create_chat_completion_with_process_deadline(
+            transport_config=doubleword.DoublewordTransportConfig("secret", "https://api.doubleword.ai/v1", 90),
+            kwargs={"model": "model", "messages": []},
+            deadline_seconds=1,
+        )
+
+    assert process.started
+    assert process.terminated
+    assert process.killed
+
+
+def test_deadline_failure_counts_initial_call_before_response(monkeypatch):
+    def deadline_failure(**_kwargs):
+        raise doubleword.ProviderDeadlineExceeded("provider_deadline_exceeded after 1 seconds")
+
+    monkeypatch.setattr(doubleword, "_chat_completion_content", deadline_failure)
+
+    result = extract_section(FakeOpenAIClient([]), "model", _chunk(), _pages(), json_mode=True, max_attempts=1)
+
+    assert not result.passed
+    assert result.failure_category == "provider_deadline_exceeded"
+    assert result.initial_call_count == 1
+    assert result.automatic_retry_count == 0
+    assert result.corrective_abstention_retry_count == 0
+    assert response_schema_status(result) == "not run"
+    assert citation_validation_status(result) == "not run"
+    assert len(result.attempt_records) == 1
+    assert result.attempt_records[0].terminal_status == "deadline_exceeded"
+
+
+def test_deadline_failure_does_not_trigger_corrective_abstention_retry(monkeypatch):
+    def deadline_failure(**_kwargs):
+        raise doubleword.ProviderDeadlineExceeded("provider_deadline_exceeded after 1 seconds")
+
+    monkeypatch.setattr(doubleword, "_chat_completion_content", deadline_failure)
+
+    result = extract_section(
+        FakeOpenAIClient([]),
+        "model",
+        _chunk(),
+        _pages(),
+        json_mode=True,
+        max_attempts=1,
+        allow_abstention_retry=True,
+    )
+
+    assert result.failure_category == "provider_deadline_exceeded"
+    assert result.initial_call_count == 1
+    assert result.corrective_abstention_retry_count == 0
+    assert len(result.attempt_records) == 1
 
 
 def test_pydantic_validation_failure_retries_once():
@@ -1416,6 +1531,30 @@ def test_stop_on_first_terminal_failure_after_corrective_retry(monkeypatch):
     assert result[0].corrective_abstention_retry_count == 1
 
 
+def test_progress_labels_distinguish_starting_waiting_and_passed(monkeypatch):
+    client = FakeOpenAIClient([json.dumps(_provider_payload_from_canonical(_valid_payload()))])
+    monkeypatch.setattr(doubleword, "doubleword_client_from_env", lambda settings: client)
+    events = []
+
+    result = map_sections_through_doubleword(
+        [_chunk("chunk_001")],
+        _pages(),
+        _settings(),
+        json_mode=True,
+        max_attempts=1,
+        stop_on_first_failure=True,
+        allow_abstention_retry=True,
+        progress_callback=lambda index, total, chunk_id, state: events.append((index, total, chunk_id, state)),
+    )
+
+    assert result[0].passed
+    assert events == [
+        (1, 1, "chunk_001", "starting"),
+        (1, 1, "chunk_001", "waiting"),
+        (1, 1, "chunk_001", "passed"),
+    ]
+
+
 def test_successful_existing_chunk_is_not_called_again_on_retry():
     existing = [
         ExtractionJobResult(
@@ -2082,6 +2221,33 @@ class FakeOpenAIClient:
             choices=[SimpleNamespace(message=SimpleNamespace(content=response), finish_reason=finish_reason)],
             usage=self.usage,
         )
+
+
+class FakeDeadlineQueue:
+    def empty(self):
+        return True
+
+
+class FakeDeadlineProcess:
+    def __init__(self):
+        self.started = False
+        self.terminated = False
+        self.killed = False
+
+    def start(self):
+        self.started = True
+
+    def join(self, _timeout=None):
+        return None
+
+    def is_alive(self):
+        return self.started
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
 
 
 class FakeStreamlit:

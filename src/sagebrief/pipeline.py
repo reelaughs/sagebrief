@@ -119,7 +119,7 @@ def run_doubleword_analysis(
     max_attempts: int = 2,
     stop_on_first_failure: bool = False,
     allow_abstention_retry: bool = False,
-    progress_callback: Callable[[int, int, str], None] | None = None,
+    progress_callback: Callable[[int, int, str, str], None] | None = None,
     mapper: Callable[..., list[ExtractionJobResult]] = map_sections_through_doubleword,
 ) -> AnalysisPipelineResult:
     cache_key = analysis_cache_key(document_hash, settings.doubleword_model or "", SECTION_EXTRACT_PROMPT_VERSION)
@@ -127,6 +127,7 @@ def run_doubleword_analysis(
         chunks,
         document.pages,
         settings,
+        document_hash=document_hash,
         json_mode=json_mode,
         retry_chunk_ids=retry_chunk_ids,
         max_attempts=max_attempts,

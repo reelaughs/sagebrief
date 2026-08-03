@@ -243,8 +243,15 @@ def _render_analysis_controls(extracted_document, document_chunks: list) -> None
 def _run_analysis(extracted_document, document_chunks: list, settings: Settings, *, retry_chunk_ids=None) -> None:
     progress = st.empty()
 
-    def update_progress(completed: int, total: int, _chunk_id: str) -> None:
-        progress.info(f"Analyzing section {completed} of {total}")
+    def update_progress(index: int, total: int, _chunk_id: str, state: str) -> None:
+        if state == "starting":
+            progress.info(f"Starting section {index} of {total}")
+        elif state == "waiting":
+            progress.info(f"Waiting for section {index} of {total}")
+        elif state == "passed":
+            progress.info(f"Section {index} of {total} passed")
+        else:
+            progress.warning(f"Section {index} of {total} failed")
 
     try:
         if retry_chunk_ids:
@@ -374,7 +381,13 @@ def _response_schema_status(result) -> str:
     if bool(_result_attr(result, "response_schema_validation_passed", False)):
         return "passed"
     category = _result_attr(result, "failure_category", None)
-    if category in {"internal_application_error", "transport", "truncated_completion", "json_parse"}:
+    if category in {
+        "internal_application_error",
+        "transport",
+        "provider_deadline_exceeded",
+        "truncated_completion",
+        "json_parse",
+    }:
         return "not run"
     return "failed"
 
@@ -386,6 +399,7 @@ def _citation_validation_status(result) -> str:
     if category in {
         "internal_application_error",
         "transport",
+        "provider_deadline_exceeded",
         "truncated_completion",
         "json_parse",
         "response_schema",
@@ -467,6 +481,23 @@ def _render_structural_diagnostic(result) -> None:
                 "provider item counts: "
                 + ", ".join(f"{item.field}: {item.count}" for item in provider_counts)
             )
+        attempts = _result_attr(result, "attempt_records", ()) or ()
+        if attempts:
+            st.markdown("Provider attempt records")
+            for attempt in attempts:
+                elapsed = getattr(attempt, "elapsed_seconds", None)
+                elapsed_text = f"{elapsed:.3f}s" if isinstance(elapsed, (int, float)) else "not completed"
+                deadline = getattr(attempt, "configured_deadline_seconds", None)
+                st.caption(
+                    f"{getattr(attempt, 'attempt_id', 'unknown')}: "
+                    f"{getattr(attempt, 'call_type', 'unknown')} | "
+                    f"{getattr(attempt, 'terminal_status', 'unknown')} | "
+                    f"deadline {deadline if deadline is not None else 'not set'}s | "
+                    f"elapsed {elapsed_text}"
+                )
+                error_code = getattr(attempt, "sanitized_error_code", None)
+                if error_code:
+                    st.caption(f"error code: {error_code}")
         if diagnostic.top_level_keys:
             st.caption("top-level keys: " + ", ".join(diagnostic.top_level_keys))
         if diagnostic.normalized_top_level_keys:
