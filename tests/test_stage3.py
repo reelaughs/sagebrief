@@ -10,7 +10,12 @@ import pytest
 
 from sagebrief.config import Settings
 from sagebrief.chunking import build_page_chunks
-from sagebrief.evidence_registry import EvidencePassage, build_evidence_registry
+from sagebrief.evidence_registry import (
+    MAX_REQUEST_EVIDENCE_PASSAGES,
+    EvidencePassage,
+    build_bounded_evidence_window,
+    build_evidence_registry,
+)
 from sagebrief.integrations import doubleword
 from sagebrief.integrations.doubleword import (
     ExtractionJobResult,
@@ -37,6 +42,7 @@ from sagebrief.pipeline import (
     cached_analysis_result,
     extract_upload_to_pipeline,
     run_doubleword_analysis,
+    run_core_analysis,
     store_analysis_state,
 )
 from sagebrief.semantic_chunking import (
@@ -60,6 +66,89 @@ from sagebrief.section_validation import (
 )
 from sagebrief.synthesis import SynthesisError, SynthesisResult, build_allowed_citation_registry
 from sagebrief.validation import load_json, validate_briefing_payload
+
+
+@pytest.mark.parametrize("case,path,code", [
+    ("wrong_type", "$.actors[0].role", "string_type"),
+    ("missing", "$.actors[0].role", "missing"),
+    ("unknown", "$.actors[0].unexpected", "extra_forbidden"),
+    ("enum", "$.extraction_disposition", "literal_error"),
+    ("dangling", "$.claims[0].evidence_ids[0]", "unknown_id"),
+    ("undersized", "$.claims[0].evidence_ids", "too_short"),
+])
+def test_schema_failure_persists_only_sanitized_diagnostics(monkeypatch, tmp_path, case, path, code):
+    from sagebrief import schema_diagnostics
+
+    target = tmp_path / "schema.jsonl"
+    monkeypatch.setattr(schema_diagnostics, "SCHEMA_DIAGNOSTIC_PATH", target)
+    payload = _provider_payload_from_canonical(_valid_payload())
+    sensitive = "PRIVATE provider content never persist"
+    if case == "wrong_type":
+        payload["actors"][0]["role"] = {"text": sensitive}
+    elif case == "missing":
+        del payload["actors"][0]["role"]
+    elif case == "unknown":
+        payload["actors"][0]["unexpected"] = sensitive
+    elif case == "enum":
+        payload["extraction_disposition"] = sensitive
+    elif case == "dangling":
+        payload["claims"][0]["evidence_ids"] = [sensitive]
+    else:
+        payload["claims"][0]["evidence_ids"] = []
+    client = FakeOpenAIClient([json.dumps(payload)])
+    result = extract_section(client, "kimi-test", _chunk(), _pages(), json_mode=True,
+                             max_attempts=1, provider_name="ai&")
+    assert result.failure_category == "response_schema"
+    assert len(client.calls) == 1
+    saved = target.read_text(encoding="utf-8")
+    record = json.loads(saved)
+    assert record["provider"] == "ai&"
+    assert record["model"] == "kimi-test"
+    assert record["attempt_id"] == result.attempt_records[0].attempt_id
+    assert any(issue["path"] == path and issue["error_type"] == code for issue in record["schema_errors"])
+    assert record["missing_required_fields"] == (case == "missing")
+    assert record["unknown_fields_present"] == (case == "unknown")
+    assert record["array_cardinality_violation"] == (case == "undersized")
+    assert record["evidence_resolution"]["unknown_id_count"] == (1 if case == "dangling" else 0)
+    assert sensitive not in saved
+    assert "The issuer creates tokens" not in saved
+    assert "raw_data" not in record
+
+
+@pytest.mark.parametrize("values,code", [([], "too_short"), (["private"] * 3, "too_long")])
+def test_persistent_schema_array_constraints(monkeypatch, tmp_path, values, code):
+    from pydantic import BaseModel, Field, ValidationError
+    from sagebrief import schema_diagnostics
+
+    class BoundedFixture(BaseModel):
+        items: list[str] = Field(min_length=1, max_length=2)
+
+    monkeypatch.setattr(schema_diagnostics, "SCHEMA_DIAGNOSTIC_PATH", tmp_path / "schema.jsonl")
+    with pytest.raises(ValidationError) as caught:
+        BoundedFixture.model_validate({"items": values})
+    record = schema_diagnostics.persist_schema_diagnostic(
+        attempt=SimpleNamespace(provider_name="ai&", model="test", attempt_id="test", chunk_id="chunk_001", pages=(1,)),
+        finish_reason="stop", raw_data={"items": values}, normalized_keys=["items"],
+        schema=BoundedFixture.model_json_schema(), registry=[], error=caught.value,
+    )
+    issue = record["schema_errors"][0]
+    assert issue["error_type"] == code
+    assert issue["expected"]["minItems"] == 1
+    assert issue["expected"]["maxItems"] == 2
+    assert issue["received"]["length"] == len(values)
+    assert record["array_cardinality_violation"]
+    assert "private" not in json.dumps(record)
+
+
+def test_json_parse_failure_does_not_create_schema_log(monkeypatch, tmp_path):
+    from sagebrief import schema_diagnostics
+
+    target = tmp_path / "schema.jsonl"
+    monkeypatch.setattr(schema_diagnostics, "SCHEMA_DIAGNOSTIC_PATH", target)
+    result = extract_section(FakeOpenAIClient(['{"actors":']), "model", _chunk(), _pages(),
+                             json_mode=True, max_attempts=1)
+    assert result.failure_category == "json_parse"
+    assert not target.exists()
 
 
 def test_valid_section_extract_response_and_json_mode_request():
@@ -187,6 +276,54 @@ def test_build_section_extract_messages_include_required_context():
     assert '"mechanism_relationships":[]' in text
 
 
+@pytest.mark.parametrize("strict_json_only", [False, True])
+@pytest.mark.parametrize("corrective_abstention_retry", [False, True])
+def test_stage3_contract_explicit_profile_and_metric_types(strict_json_only, corrective_abstention_retry):
+    messages = build_section_extract_messages(
+        _chunk(), strict_json_only=strict_json_only,
+        corrective_abstention_retry=corrective_abstention_retry,
+    )
+    text = "\n".join(message["content"] for message in messages)
+    schema = doubleword.ProviderSectionExtract.model_json_schema()
+    assert "broad_structure" not in text
+    assert "broad_structure" not in json.dumps(schema)
+    assert "broad_structure" not in doubleword.KEY_ALIASES
+    assert "structure_summary is required" in text
+    assert '"structure_summary":""' in text
+    assert "structure_summary" in schema["$defs"]["ProviderDocumentProfile"]["required"]
+    assert "Every metrics[*].value must be a JSON string or null" in text
+    assert 'use "value":"100", never "value":100' in text
+    assert '"value":null' in text
+    metric_schema = schema["$defs"]["ProviderMetric"]["properties"]["value"]
+    assert {item["type"] for item in metric_schema["anyOf"]} == {"string", "null"}
+
+
+def test_observed_kimi_schema_failure_remains_rejected():
+    from pydantic import ValidationError
+
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["document_profile"]["broad_structure"] = payload["document_profile"].pop("structure_summary")
+    payload["metrics"] = [{**payload["metrics"][0], "value": number} for number in (100, 200, 300)]
+    with pytest.raises(ValidationError) as caught:
+        adapt_provider_section_payload(payload, evidence_registry=build_evidence_registry(_chunk()), chunk=_chunk())
+    failures = {(tuple(item["loc"]), item["type"]) for item in caught.value.errors()}
+    assert failures == {
+        (("document_profile", "structure_summary"), "missing"),
+        (("document_profile", "broad_structure"), "extra_forbidden"),
+    } | {(("metrics", index, "value"), "string_type") for index in range(3)}
+
+
+@pytest.mark.parametrize("value", ["100", None])
+def test_canonical_profile_and_metric_response_passes_without_schema_changes(value):
+    payload = _provider_payload_from_canonical(_valid_payload())
+    payload["metrics"][0]["value"] = value
+    adapted = adapt_provider_section_payload(payload, evidence_registry=build_evidence_registry(_chunk()), chunk=_chunk())
+    extract = SectionExtract.model_validate(adapted)
+    validate_section_extract(extract, chunk=_chunk(), pages=_pages())
+    assert extract.document_profile.structure_summary == payload["document_profile"]["structure_summary"]
+    assert extract.metrics[0].value == value
+
+
 def test_evidence_registry_has_stable_ids_and_document_order():
     first = build_evidence_registry(_chunk())
     second = build_evidence_registry(_chunk())
@@ -212,6 +349,109 @@ def test_evidence_registry_sentence_segmentation():
         "First supported sentence.",
         "Second supported sentence.",
     ]
+
+
+def test_bounded_evidence_window_preserves_ids_pages_and_document_order():
+    page = PageText(
+        page=1,
+        text=" ".join(
+            f"Stablecoin issuer reserve redemption sentence {index} describes users and tokens."
+            for index in range(24)
+        ),
+        char_count=len(
+            " ".join(
+                f"Stablecoin issuer reserve redemption sentence {index} describes users and tokens."
+                for index in range(24)
+            )
+        ),
+    )
+    chunk = build_page_chunks([page], target_chars=4000, max_chars=4000)[0]
+    registry = build_evidence_registry(chunk)
+
+    window = build_bounded_evidence_window(registry, max_passages=8, max_chars=2_000)
+
+    assert len(window) == 8
+    assert [item.evidence_id for item in window] == [item.evidence_id for item in registry[:8]]
+    assert [item.page for item in window] == [1] * 8
+    assert [item.start_offset for item in window] == sorted(item.start_offset for item in window)
+
+
+def test_section_request_uses_bounded_evidence_window_without_renumbering_ids():
+    page = PageText(
+        page=1,
+        text=" ".join(
+            f"Stablecoin issuer reserve redemption sentence {index} describes users and tokens."
+            for index in range(MAX_REQUEST_EVIDENCE_PASSAGES + 6)
+        ),
+        char_count=len(
+            " ".join(
+                f"Stablecoin issuer reserve redemption sentence {index} describes users and tokens."
+                for index in range(MAX_REQUEST_EVIDENCE_PASSAGES + 6)
+            )
+        ),
+    )
+    chunk = build_page_chunks([page], target_chars=4000, max_chars=4000)[0]
+    registry = build_evidence_registry(chunk)
+    window = build_bounded_evidence_window(registry)
+    provider_payload = {
+        "chunk_id": chunk.id,
+        "pages": chunk.pages,
+        "extraction_disposition": "supported_content",
+        "no_relevant_reason": None,
+        "document_profile": None,
+        "claims": [
+            {
+                "statement": "A stablecoin issuer and redemption process are described.",
+                "claim_type": "descriptive",
+                "evidence_ids": [window[0].evidence_id],
+            }
+        ],
+    }
+    client = FakeOpenAIClient([json.dumps(provider_payload)])
+
+    extract_section(client, "model", chunk, [page], json_mode=True, max_attempts=1)
+
+    request_text = "\n".join(message["content"] for message in client.calls[0]["messages"])
+    assert len(window) == MAX_REQUEST_EVIDENCE_PASSAGES
+    assert window[0].evidence_id in request_text
+    assert window[-1].evidence_id in request_text
+    assert registry[MAX_REQUEST_EVIDENCE_PASSAGES].evidence_id not in request_text
+
+
+def test_provider_cannot_cite_evidence_outside_supplied_window():
+    page = PageText(
+        page=1,
+        text=" ".join(
+            f"Stablecoin issuer reserve redemption sentence {index} describes users and tokens."
+            for index in range(24)
+        ),
+        char_count=len(
+            " ".join(
+                f"Stablecoin issuer reserve redemption sentence {index} describes users and tokens."
+                for index in range(24)
+            )
+        ),
+    )
+    chunk = build_page_chunks([page], target_chars=4000, max_chars=4000)[0]
+    registry = build_evidence_registry(chunk)
+    window = build_bounded_evidence_window(registry, max_passages=8, max_chars=2_000)
+    payload = {
+        "chunk_id": chunk.id,
+        "pages": chunk.pages,
+        "extraction_disposition": "supported_content",
+        "no_relevant_reason": None,
+        "document_profile": None,
+        "claims": [
+            {
+                "statement": "A stablecoin issuer and redemption process are described.",
+                "claim_type": "descriptive",
+                "evidence_ids": [registry[8].evidence_id],
+            }
+        ],
+    }
+
+    with pytest.raises(Exception, match="unknown evidence_id"):
+        adapt_provider_section_payload(payload, evidence_registry=window, chunk=chunk)
 
 
 def test_evidence_id_resolution_uses_exact_page_and_quotation():
@@ -440,16 +680,9 @@ def test_configured_deadline_reaches_transport(monkeypatch):
 
 
 def test_process_deadline_terminates_underlying_operation(monkeypatch):
-    process = FakeDeadlineProcess()
+    process = FakeDeadlineSubprocess()
 
-    class FakeContext:
-        def Queue(self, maxsize=1):
-            return FakeDeadlineQueue()
-
-        def Process(self, target, args):
-            return process
-
-    monkeypatch.setattr(doubleword, "_process_context", lambda: FakeContext())
+    monkeypatch.setattr(doubleword.subprocess, "Popen", lambda *_args, **_kwargs: process)
 
     with pytest.raises(doubleword.ProviderDeadlineExceeded):
         doubleword._create_chat_completion_with_process_deadline(
@@ -458,8 +691,6 @@ def test_process_deadline_terminates_underlying_operation(monkeypatch):
             deadline_seconds=1,
         )
 
-    assert process.started
-    assert process.terminated
     assert process.killed
 
 
@@ -1622,11 +1853,11 @@ def test_app_controlled_verification_uses_zero_automatic_retries(monkeypatch):
         required_chunk_count=1,
     )
 
-    def fake_run_doubleword_analysis(**kwargs):
+    def fake_run_core_analysis(**kwargs):
         captured.update(kwargs)
         return analysis_result
 
-    monkeypatch.setattr(app, "run_doubleword_analysis", fake_run_doubleword_analysis)
+    monkeypatch.setattr(app, "run_core_analysis", fake_run_core_analysis)
     fake_st.session_state = {"document_hash": "h", "section_map_results": []}
 
     app._run_analysis(_document(), [_chunk()], _settings())
@@ -1635,6 +1866,35 @@ def test_app_controlled_verification_uses_zero_automatic_retries(monkeypatch):
     assert captured["stop_on_first_failure"] is True
     assert captured["allow_abstention_retry"] is True
     assert app.APP_SECTION_EXTRACTION_AUTOMATIC_RETRIES == 0
+
+
+def test_core_analysis_defaults_to_aiand_model_with_optional_mapper():
+    captured = {}
+
+    def mapper(chunks, pages, settings, **kwargs):
+        captured["settings"] = settings
+        captured.update(kwargs)
+        return [
+            ExtractionJobResult(
+                chunk_id="chunk_001",
+                extract=SectionExtract.model_validate(_valid_payload(chunk_id="chunk_001")),
+                response_schema_validation_passed=True,
+                citation_validation_passed=True,
+            )
+        ]
+
+    result = run_core_analysis(
+        document=_document(),
+        chunks=[_chunk()],
+        document_hash="hash-a",
+        settings=_settings(),
+        mapper=mapper,
+    )
+
+    assert captured["max_attempts"] == 1
+    assert captured["stop_on_first_failure"] is True
+    assert result.merged.model == "moonshotai/kimi-k2.7-code"
+    assert result.ready_for_synthesis
 
 
 def test_store_analysis_state_marks_partial_failure_until_all_chunks_pass():
@@ -1820,7 +2080,7 @@ def test_stage4_controls_do_not_corrupt_stage3_success_on_exception(monkeypatch,
         required_chunk_count=2,
     )
 
-    monkeypatch.setattr(app, "run_doubleword_analysis", lambda **_kwargs: analysis_result)
+    monkeypatch.setattr(app, "run_core_analysis", lambda **_kwargs: analysis_result)
     kimi_calls = 0
 
     def broken_synthesis(**_kwargs):
@@ -2223,31 +2483,19 @@ class FakeOpenAIClient:
         )
 
 
-class FakeDeadlineQueue:
-    def empty(self):
-        return True
-
-
-class FakeDeadlineProcess:
+class FakeDeadlineSubprocess:
     def __init__(self):
-        self.started = False
-        self.terminated = False
         self.killed = False
-
-    def start(self):
-        self.started = True
-
-    def join(self, _timeout=None):
-        return None
-
-    def is_alive(self):
-        return self.started
-
-    def terminate(self):
-        self.terminated = True
+        self.returncode = None
 
     def kill(self):
         self.killed = True
+
+    def communicate(self, _input=None, timeout=None):
+        if not self.killed:
+            raise doubleword.subprocess.TimeoutExpired("python", timeout)
+        self.returncode = -9
+        return "", ""
 
 
 class FakeStreamlit:

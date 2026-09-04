@@ -12,6 +12,7 @@ from .integrations.doubleword import (
     map_sections_through_doubleword,
     with_user_retry_count,
 )
+from .integrations.kimi_stage3 import map_sections_through_kimi
 from .merge import merge_section_extracts
 from .models import Briefing, ExtractedDocument, MergedSectionAnalysis, TextChunk
 from .pdf import extract_pdf_pages
@@ -142,6 +143,55 @@ def run_doubleword_analysis(
         passed_extracts,
         prompt_version=SECTION_EXTRACT_PROMPT_VERSION,
         model=settings.doubleword_model or "",
+        document_hash=document_hash,
+        failed_chunks=failed_chunk_ids,
+    )
+    return AnalysisPipelineResult(
+        cache_key=cache_key,
+        map_results=map_results,
+        merged=merged,
+        required_chunk_count=len(chunks),
+    )
+
+
+def run_core_analysis(
+    *,
+    document: ExtractedDocument,
+    chunks: list[TextChunk],
+    document_hash: str,
+    settings: Settings,
+    json_mode: bool = True,
+    existing_results: list[ExtractionJobResult] | None = None,
+    retry_chunk_ids: set[str] | None = None,
+    max_attempts: int = 1,
+    stop_on_first_failure: bool = True,
+    allow_abstention_retry: bool = False,
+    progress_callback: Callable[[int, int, str, str], None] | None = None,
+    mapper: Callable[..., list[ExtractionJobResult]] | None = None,
+) -> AnalysisPipelineResult:
+    provider = settings.stage3_provider
+    selected_mapper = mapper or (map_sections_through_doubleword if provider == "doubleword" else map_sections_through_kimi)
+    model_id = settings.doubleword_model or "" if provider == "doubleword" else settings.aiand_model
+    cache_key = analysis_cache_key(document_hash, model_id, SECTION_EXTRACT_PROMPT_VERSION)
+    new_results = selected_mapper(
+        chunks,
+        document.pages,
+        settings,
+        document_hash=document_hash,
+        json_mode=json_mode,
+        retry_chunk_ids=retry_chunk_ids,
+        max_attempts=max_attempts,
+        stop_on_first_failure=stop_on_first_failure,
+        allow_abstention_retry=allow_abstention_retry,
+        progress_callback=progress_callback,
+    )
+    map_results = _merge_retry_results(existing_results or [], new_results, retry_chunk_ids)
+    passed_extracts = [result.extract for result in map_results if result.passed and result.extract is not None]
+    failed_chunk_ids = [result.chunk_id for result in map_results if not result.passed]
+    merged = merge_section_extracts(
+        passed_extracts,
+        prompt_version=SECTION_EXTRACT_PROMPT_VERSION,
+        model=model_id,
         document_hash=document_hash,
         failed_chunks=failed_chunk_ids,
     )

@@ -13,6 +13,7 @@ DEFAULT_NOSANA_BASE_URL = "https://dashboard.k8s.prd.nos.ci/api"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 90
 DEFAULT_MAX_PARALLEL_EXTRACTIONS = 4
 DEFAULT_AIAND_SYNTHESIS_MAX_COMPLETION_TOKENS = 32768
+DEFAULT_STAGE3_PROVIDER = "aiand"
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class Settings:
     request_timeout_seconds: int
     max_parallel_extractions: int
     aiand_synthesis_max_completion_tokens: int
+    stage3_provider: str = DEFAULT_STAGE3_PROVIDER
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -53,7 +55,14 @@ class Settings:
                 "AIAND_SYNTHESIS_MAX_COMPLETION_TOKENS",
                 DEFAULT_AIAND_SYNTHESIS_MAX_COMPLETION_TOKENS,
             ),
+            stage3_provider=(os.getenv("SAGEBRIEF_STAGE3_PROVIDER") or DEFAULT_STAGE3_PROVIDER).strip().lower(),
         )
+
+    @property
+    def stage3_model_id(self) -> str:
+        if self.stage3_provider == "doubleword":
+            return self.doubleword_model or ""
+        return self.aiand_model
 
     def missing_provider_values(self) -> list[str]:
         missing: list[str] = []

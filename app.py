@@ -31,6 +31,7 @@ from sagebrief.pipeline import (
     analysis_cache_key,
     extract_upload_to_pipeline,
     load_validated_fixture,
+    run_core_analysis,
     run_doubleword_analysis,
     store_analysis_state,
     store_briefing_state,
@@ -207,7 +208,7 @@ def _render_analysis_controls(extracted_document, document_chunks: list) -> None
     document_hash = st.session_state.get("document_hash") or ""
     current_cache_key = analysis_cache_key(
         document_hash,
-        settings.doubleword_model or "",
+        settings.stage3_model_id,
         SECTION_EXTRACT_PROMPT_VERSION,
     )
     cached = (
@@ -260,7 +261,7 @@ def _run_analysis(extracted_document, document_chunks: list, settings: Settings,
                 chunk = _chunk_by_id(chunk_id)
                 labels.append(_page_range_label(chunk.pages if chunk else []))
             progress.info("Retrying failed section " + ", ".join(labels))
-        result = run_doubleword_analysis(
+        result = run_core_analysis(
             document=extracted_document,
             chunks=document_chunks,
             document_hash=st.session_state.get("document_hash") or "",

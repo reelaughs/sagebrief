@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import multiprocessing
+import os
 import re
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -16,8 +19,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from ..chunking import chunk_page_text_map
 from ..config import Settings
-from ..evidence_registry import EvidencePassage, build_evidence_registry, registry_by_id
+from ..evidence_registry import EvidencePassage, build_bounded_evidence_window, build_evidence_registry, registry_by_id
 from ..models import PageText, SectionExtract, TextChunk
+from ..schema_diagnostics import persist_schema_diagnostic
 from ..section_validation import CitationGroundingDiagnostic, SectionExtractValidationError, validate_section_extract
 from .aiand import ModelUnavailableError, ProviderConfigError
 
@@ -167,6 +171,8 @@ class ProviderAttemptRecord:
     call_type: Literal["initial", "automatic_validation_retry", "corrective_abstention_retry"]
     started_at: str
     configured_deadline_seconds: int | None
+    provider_name: str = "doubleword"
+    model: str | None = None
     terminal_status: str = "started"
     completed_at: str | None = None
     elapsed_seconds: float | None = None
@@ -643,8 +649,11 @@ def extract_section(
     deadline_seconds: int | None = None,
     transport_config: DoublewordTransportConfig | None = None,
     document_hash: str = "",
+    provider_name: str = "doubleword",
+    completion_max_tokens: int = SECTION_EXTRACT_MAX_TOKENS,
+    completion_token_parameter: Literal["max_tokens", "max_completion_tokens"] = "max_tokens",
 ) -> ExtractionJobResult:
-    evidence_registry = build_evidence_registry(chunk)
+    evidence_registry = build_bounded_evidence_window(build_evidence_registry(chunk))
     messages = build_section_extract_messages(
         chunk,
         evidence_registry=evidence_registry,
@@ -663,6 +672,9 @@ def extract_section(
         transport_config=transport_config,
         document_hash=document_hash,
         call_type="initial",
+        provider_name=provider_name,
+        completion_max_tokens=completion_max_tokens,
+        completion_token_parameter=completion_token_parameter,
     )
     if allow_abstention_retry and should_retry_suspicious_abstention(result, chunk, evidence_registry):
         corrective_messages = build_section_extract_messages(
@@ -684,6 +696,9 @@ def extract_section(
             transport_config=transport_config,
             document_hash=document_hash,
             call_type="corrective_abstention_retry",
+            provider_name=provider_name,
+            completion_max_tokens=completion_max_tokens,
+            completion_token_parameter=completion_token_parameter,
         )
         if corrective.passed:
             return replace(
@@ -724,6 +739,9 @@ def _extract_section_attempts(
     transport_config: DoublewordTransportConfig | None,
     document_hash: str,
     call_type: Literal["initial", "corrective_abstention_retry"],
+    provider_name: str,
+    completion_max_tokens: int,
+    completion_token_parameter: Literal["max_tokens", "max_completion_tokens"],
 ) -> ExtractionJobResult:
 
     attempt_records: list[ProviderAttemptRecord] = []
@@ -733,6 +751,8 @@ def _extract_section_attempts(
             chunk=chunk,
             call_type=call_type if attempt == 0 else "automatic_validation_retry",
             deadline_seconds=deadline_seconds,
+            provider_name=provider_name,
+            model=model,
         )
         _write_attempt_event(attempt_record)
         raw_data: dict[str, Any] | None = None
@@ -744,7 +764,8 @@ def _extract_section_attempts(
                 model=model,
                 messages=messages,
                 response_format={"type": "json_object"} if json_mode else None,
-                max_tokens=SECTION_EXTRACT_MAX_TOKENS,
+                max_tokens=completion_max_tokens,
+                token_parameter=completion_token_parameter,
                 deadline_seconds=deadline_seconds,
                 transport_config=transport_config,
             )
@@ -883,6 +904,16 @@ def _extract_section_attempts(
                 attempt_records=tuple(attempt_records),
             )
         except ValidationError as exc:
+            persist_schema_diagnostic(
+                attempt=attempt_record,
+                finish_reason=completion.finish_reason if completion is not None else None,
+                raw_data=raw_data or {},
+                normalized_keys=sorted({KEY_ALIASES.get(key, key) for key in (raw_data or {})}
+                                       | set(SECTION_LIST_FIELDS) | {"document_profile"}),
+                schema=(SectionExtract if data is not None else ProviderSectionExtract).model_json_schema(),
+                registry=evidence_registry,
+                error=exc,
+            )
             schema_issues = _schema_validation_issues(exc)
             diagnostic = structural_diagnostic(
                 raw_data=raw_data,
@@ -911,6 +942,15 @@ def _extract_section_attempts(
                 attempt_records=tuple(attempt_records),
             )
         except ProviderEvidenceResolutionError as exc:
+            persist_schema_diagnostic(
+                attempt=attempt_record,
+                finish_reason=completion.finish_reason if completion is not None else None,
+                raw_data=raw_data or {},
+                normalized_keys=sorted({KEY_ALIASES.get(key, key) for key in (raw_data or {})}
+                                       | set(SECTION_LIST_FIELDS) | {"document_profile"}),
+                schema=ProviderSectionExtract.model_json_schema(),
+                registry=evidence_registry,
+            )
             diagnostic = structural_diagnostic(
                 raw_data=raw_data,
                 normalized_data=data,
@@ -1078,8 +1118,14 @@ def build_section_extract_messages(
                 'metrics [{"name":"","definition":"","value":null,"unit":null,"evidence_ids":["evidence_chunk_001_0001"]}], '
                 'uncertainties [{"issue":"","why_uncertain":"","evidence_ids":["evidence_chunk_001_0001"]}], '
                 'glossary_terms [{"term":"","definition":"","evidence_ids":["evidence_chunk_001_0001"]}]. '
-                "Include document_profile when the chunk supports document purpose, document type, and broad "
-                "structure; otherwise set it to null:\n"
+                "Every metrics[*].value must be a JSON string or null. Quote numeric values: "
+                'use "value":"100", never "value":100; use "value":null when no value is stated. '
+                "Include document_profile when the chunk supports document purpose, document type, and "
+                "structure; otherwise set it to null. When document_profile is an object, "
+                "structure_summary is required: a string of 10-800 characters. Use exactly these fields:\n"
+                'document_profile {"document_type":"","purpose":"","structure_summary":"",'
+                '"evidence_ids":["evidence_chunk_001_0001"]}.\n'
+                "Top-level object example:\n"
                 "{"
                 '"chunk_id":"chunk_001","pages":[1],'
                 '"extraction_disposition":"no_relevant_content","no_relevant_reason":"title_or_cover_page",'
@@ -1637,15 +1683,16 @@ def _chat_completion_content(
     messages: list[dict[str, str]],
     response_format: dict[str, str] | None,
     max_tokens: int,
+    token_parameter: Literal["max_tokens", "max_completion_tokens"] = "max_tokens",
     deadline_seconds: int | None = None,
     transport_config: DoublewordTransportConfig | None = None,
 ) -> ChatCompletionPayload:
     kwargs = {
         "model": model,
         "messages": messages,
-        "max_tokens": max_tokens,
         "temperature": 0,
     }
+    kwargs[token_parameter] = max_tokens
     if response_format is not None:
         kwargs["response_format"] = response_format
     if transport_config is not None and deadline_seconds is not None:
@@ -1674,34 +1721,32 @@ def _create_chat_completion_with_process_deadline(
     kwargs: dict,
     deadline_seconds: int,
 ) -> ChatCompletionPayload:
-    ctx = _process_context()
-    queue = ctx.Queue(maxsize=1)
-    process = ctx.Process(
-        target=_isolated_chat_completion_worker,
-        args=(
-            queue,
-            {
-                "api_key": transport_config.api_key,
-                "base_url": transport_config.base_url,
-                "timeout_seconds": transport_config.timeout_seconds,
-            },
-            kwargs,
-        ),
+    timeout = max(1, int(deadline_seconds))
+    env = _isolated_worker_env(transport_config)
+    process = subprocess.Popen(
+        [sys.executable, "-c", _SUBPROCESS_WORKER_CODE],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        cwd=str(Path.cwd()),
     )
-    process.start()
-    process.join(max(1, int(deadline_seconds)))
-    if process.is_alive():
-        process.terminate()
-        process.join(5)
-        if process.is_alive():
-            process.kill()
-            process.join(5)
+    try:
+        stdout, stderr = process.communicate(json.dumps(kwargs), timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        process.kill()
+        process.communicate(timeout=5)
         raise ProviderDeadlineExceeded(
-            f"provider_deadline_exceeded after {int(deadline_seconds)} seconds"
-        )
-    if queue.empty():
-        raise ProviderTransportError("provider process exited without a completion payload")
-    result = queue.get()
+            f"provider_deadline_exceeded after {timeout} seconds"
+        ) from exc
+    if process.returncode != 0:
+        raise ProviderTransportError(_sanitize_worker_error(stderr) or "provider process failed")
+    try:
+        result = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ProviderTransportError("provider process returned malformed control payload") from exc
     if result.get("status") == "ok":
         return ChatCompletionPayload(
             content=result.get("content") or "",
@@ -1714,6 +1759,59 @@ def _create_chat_completion_with_process_deadline(
             provider_request_id=result.get("provider_request_id"),
         )
     raise ProviderTransportError(result.get("error") or "provider transport error")
+
+
+_SUBPROCESS_WORKER_CODE = r"""
+import json
+import os
+import sys
+
+from openai import OpenAI
+
+payload = {"status": "error", "error": "provider worker did not complete"}
+try:
+    kwargs = json.loads(sys.stdin.read())
+    client = OpenAI(
+        api_key=os.environ["SAGEBRIEF_PROVIDER_API_KEY"],
+        base_url=os.environ["SAGEBRIEF_PROVIDER_BASE_URL"],
+        timeout=int(os.environ["SAGEBRIEF_PROVIDER_TIMEOUT_SECONDS"]),
+        max_retries=0,
+    )
+    raw_response = client.chat.completions.with_raw_response.create(**kwargs)
+    response = raw_response.parse()
+    choice = response.choices[0]
+    usage = getattr(response, "usage", None)
+    payload = {
+        "status": "ok",
+        "content": choice.message.content or "",
+        "finish_reason": getattr(choice, "finish_reason", None),
+        "prompt_tokens": getattr(usage, "prompt_tokens", None) if usage is not None else None,
+        "completion_tokens": getattr(usage, "completion_tokens", None) if usage is not None else None,
+        "total_tokens": getattr(usage, "total_tokens", None) if usage is not None else None,
+        "provider_request_id": raw_response.headers.get("x-request-id"),
+    }
+except Exception as exc:
+    payload = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+print(json.dumps(payload), end="")
+"""
+
+
+def _isolated_worker_env(transport_config: DoublewordTransportConfig) -> dict[str, str]:
+    env = dict(os.environ)
+    env["SAGEBRIEF_PROVIDER_API_KEY"] = transport_config.api_key
+    env["SAGEBRIEF_PROVIDER_BASE_URL"] = transport_config.base_url
+    env["SAGEBRIEF_PROVIDER_TIMEOUT_SECONDS"] = str(transport_config.timeout_seconds)
+    src_path = str((Path.cwd() / "src").resolve())
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = src_path if not existing_pythonpath else src_path + os.pathsep + existing_pythonpath
+    return env
+
+
+def _sanitize_worker_error(stderr: str) -> str:
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    return sanitize_provider_error(RuntimeError(lines[-1]))
 
 
 def _isolated_chat_completion_worker(queue: multiprocessing.Queue, config: dict[str, Any], kwargs: dict) -> None:
@@ -1754,6 +1852,8 @@ def _start_attempt_record(
     chunk: TextChunk,
     call_type: Literal["initial", "automatic_validation_retry", "corrective_abstention_retry"],
     deadline_seconds: int | None,
+    provider_name: str = "doubleword",
+    model: str | None = None,
 ) -> ProviderAttemptRecord:
     return ProviderAttemptRecord(
         attempt_id=f"dw_{uuid4().hex[:12]}",
@@ -1763,6 +1863,8 @@ def _start_attempt_record(
         call_type=call_type,
         started_at=_utc_now(),
         configured_deadline_seconds=deadline_seconds,
+        provider_name=provider_name,
+        model=model,
     )
 
 
@@ -1809,6 +1911,8 @@ def _attempt_record_payload(record: ProviderAttemptRecord) -> dict[str, Any]:
         "chunk_id": record.chunk_id,
         "pages": list(record.pages),
         "call_type": record.call_type,
+        "provider_name": record.provider_name,
+        "model": record.model,
         "started_at": record.started_at,
         "configured_deadline_seconds": record.configured_deadline_seconds,
         "terminal_status": record.terminal_status,

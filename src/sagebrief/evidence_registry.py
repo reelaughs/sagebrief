@@ -9,6 +9,44 @@ from .models import TextChunk
 
 MAX_PASSAGE_CHARS = 700
 MIN_PASSAGE_CHARS = 12
+MAX_REQUEST_EVIDENCE_PASSAGES = 16
+MAX_REQUEST_EVIDENCE_CHARS = 2_400
+
+_HIGH_SIGNAL_TERMS = (
+    "stablecoin",
+    "stablecoins",
+    "issuer",
+    "issuers",
+    "custodian",
+    "custodians",
+    "reserve",
+    "reserves",
+    "token",
+    "tokens",
+    "redemption",
+    "redeem",
+    "mint",
+    "minting",
+    "collateral",
+    "backing",
+    "cash",
+    "fiat",
+    "peg",
+    "par",
+    "liquidity",
+    "market maker",
+    "secondary market",
+    "regulator",
+    "regulation",
+    "risk",
+    "risks",
+    "failure",
+    "failures",
+    "depeg",
+    "run",
+    "holders",
+    "users",
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +77,74 @@ def build_evidence_registry(chunk: TextChunk) -> list[EvidencePassage]:
 
 def registry_by_id(registry: list[EvidencePassage]) -> dict[str, EvidencePassage]:
     return {passage.evidence_id: passage for passage in registry}
+
+
+def build_bounded_evidence_window(
+    registry: list[EvidencePassage],
+    *,
+    max_passages: int = MAX_REQUEST_EVIDENCE_PASSAGES,
+    max_chars: int = MAX_REQUEST_EVIDENCE_CHARS,
+) -> list[EvidencePassage]:
+    if max_passages < 1:
+        raise ValueError("max_passages must be at least 1")
+    if max_chars < MIN_PASSAGE_CHARS:
+        raise ValueError("max_chars is too small for evidence passages")
+    if len(registry) <= max_passages and sum(len(item.text) for item in registry) <= max_chars:
+        return list(registry)
+
+    selected: set[int] = set()
+    used_chars = 0
+
+    def add(index: int) -> bool:
+        nonlocal used_chars
+        if index in selected or len(selected) >= max_passages:
+            return False
+        passage_chars = len(registry[index].text)
+        if selected and used_chars + passage_chars > max_chars:
+            return False
+        selected.add(index)
+        used_chars += passage_chars
+        return True
+
+    seen_by_page: dict[int, int] = {}
+    for index, passage in enumerate(registry):
+        count = seen_by_page.get(passage.page, 0)
+        if count < 2:
+            add(index)
+        seen_by_page[passage.page] = count + 1
+
+    scored = sorted(
+        ((_evidence_window_score(passage), index) for index, passage in enumerate(registry)),
+        key=lambda item: (-item[0], item[1]),
+    )
+    for score, index in scored:
+        if score <= 0:
+            continue
+        add(index)
+
+    for index in range(len(registry)):
+        if len(selected) >= max_passages:
+            break
+        add(index)
+
+    if not selected and registry:
+        selected.add(0)
+    return [registry[index] for index in sorted(selected)]
+
+
+def _evidence_window_score(passage: EvidencePassage) -> int:
+    text = passage.text.casefold()
+    score = 0
+    for term in _HIGH_SIGNAL_TERMS:
+        if " " in term:
+            score += 3 * text.count(term)
+        else:
+            score += 2 * len(re.findall(rf"\b{re.escape(term)}\b", text))
+    if re.search(r"\b(is|are|means|refers to|defined as)\b", text):
+        score += 1
+    if re.search(r"\b(because|therefore|when|if|depends on|supports|enables)\b", text):
+        score += 1
+    return score
 
 
 def _page_passages(page_text: str) -> list[tuple[int, int, str]]:
